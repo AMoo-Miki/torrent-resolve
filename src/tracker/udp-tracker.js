@@ -5,6 +5,7 @@ import { decodeCompactPeers4, decodeCompactPeers6 } from './compact-peers.js';
 import { trackerText } from './tracker-text.js';
 import { lookUpTrackerHost } from './names.js';
 import { allowedAddresses } from './allowed-addresses.js';
+import { peersToAskForOverUdp } from '../peer-limits.js';
 
 // BEP 15 specifies retransmitting at 15 * 2^n seconds across up to 8 attempts (15s, 30s, 60s,
 // ..., almost 4 minutes total), tuned for 2008-era networks. That is far too slow for a library
@@ -52,7 +53,7 @@ class TrackerErrorResponse extends Error {}
  * @property {number} port
  * @property {number[]} scheduleMs
  * @property {AbortSignal} [signal]
- * @property {number} peerEntrySize
+ * @property {number} family - 4 or 6, of the tracker's address
  */
 
 /**
@@ -71,10 +72,9 @@ export async function announceUdp(announceUrl, opts) {
   const found = await lookUpTrackerHost(hostname, opts);
   const { answer, local } = allowedAddresses(hostname, found, opts.byCaller === true);
   const { address, family } = answer;
-  const peerEntrySize = family === 6 ? 18 : 6;
   const socket = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
 
-  const ctx = { socket, address, port: trackerPort, scheduleMs, signal: opts.signal, peerEntrySize };
+  const ctx = { socket, address, family, port: trackerPort, scheduleMs, signal: opts.signal };
 
   try {
     const connectionId = await getConnectionId(ctx);
@@ -156,8 +156,9 @@ async function sendAnnounce(ctx, connectionId, opts) {
         peerId: opts.peerId,
         key,
         port: opts.port,
+        numWant: peersToAskForOverUdp(ctx.family),
       }),
-    parseResponse: (msg) => parseAnnounceResponse(msg, transactionId, ctx.peerEntrySize),
+    parseResponse: (msg) => parseAnnounceResponse(msg, transactionId, ctx.family === 6 ? 18 : 6),
   });
 }
 
@@ -299,8 +300,9 @@ function parseConnectResponse(msg, transactionId) {
  * @param {Buffer} args.peerId
  * @param {number} args.key
  * @param {number} args.port
+ * @param {number} args.numWant
  */
-function buildAnnouncePacket({ connectionId, transactionId, infoHash, peerId, key, port }) {
+function buildAnnouncePacket({ connectionId, transactionId, infoHash, peerId, key, port, numWant }) {
   if (infoHash.length !== 20) throw new Error(`infoHash must be 20 raw bytes, got ${infoHash.length}`);
   if (peerId.length !== 20) throw new Error(`peerId must be 20 raw bytes, got ${peerId.length}`);
 
@@ -328,7 +330,7 @@ function buildAnnouncePacket({ connectionId, transactionId, infoHash, peerId, ke
   offset += 4;
   buf.writeUInt32BE(key, offset);
   offset += 4;
-  buf.writeInt32BE(50, offset); // num_want
+  buf.writeInt32BE(numWant, offset); // num_want
   offset += 4;
   buf.writeUInt16BE(port, offset);
   offset += 2;

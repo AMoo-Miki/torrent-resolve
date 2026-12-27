@@ -4,7 +4,8 @@ import { ipv6Groups } from '../connections.js';
 import { TorrentResolveError } from '../errors.js';
 import { isRedirect, redirectTarget } from '../redirects.js';
 import { percentEncodeBytes } from './url-encode.js';
-import { decodeCompactPeers4, decodeCompactPeers6, MAX_PEERS_PER_REPLY, startOfRun } from './compact-peers.js';
+import { decodeCompactPeers4, decodeCompactPeers6, startOfRun } from './compact-peers.js';
+import { maxPeersPerReply, peersToAskFor } from '../peer-limits.js';
 import { trackerText } from './tracker-text.js';
 import { lookUpTrackerHost, SlowLookupError } from './names.js';
 import { allowedAddresses } from './allowed-addresses.js';
@@ -239,7 +240,7 @@ function buildRequestUrl(announceUrl, opts) {
     'downloaded=0',
     `left=${LEFT_UNKNOWN_DECIMAL}`,
     'compact=1',
-    'numwant=50',
+    `numwant=${peersToAskFor()}`,
     'event=started', // the only announce this library ever makes per attempt
   ].join('&');
 
@@ -271,7 +272,7 @@ function readPeers(body, at, decodeCompact) {
 }
 
 /**
- * Takes the usable entries of a list of peers, up to `MAX_PEERS_PER_REPLY`. In a longer list the
+ * Takes the usable entries of a list of peers, up to `maxPeersPerReply()`. In a longer list the
  * search for them starts part of the way in, and goes on from the first entry after the last.
  * @param {Uint8Array} body checked bencode
  * @param {number} at where the list starts
@@ -281,8 +282,9 @@ function readPeers(body, at, decodeCompact) {
 export function readListedPeers(body, at, chooseStart) {
   const entries = Array.from(items(body, at));
   const start = startOfRun(entries.length, chooseStart);
+  const most = maxPeersPerReply();
   const peers = [];
-  for (let n = 0; n < entries.length && peers.length < MAX_PEERS_PER_REPLY; n += 1) {
+  for (let n = 0; n < entries.length && peers.length < most; n += 1) {
     const peer = readListedPeer(body, entries[(start + n) % entries.length]);
     if (peer) peers.push(peer);
   }
@@ -321,6 +323,7 @@ function readListedPeer(body, at) {
  * @param {Array<{host: string, port: number}>} peers6
  */
 function shareBetweenFamilies(peers4, peers6) {
-  const room4 = Math.max(MAX_PEERS_PER_REPLY / 2, MAX_PEERS_PER_REPLY - peers6.length);
-  return [...peers4.slice(0, room4), ...peers6].slice(0, MAX_PEERS_PER_REPLY);
+  const most = maxPeersPerReply();
+  const room4 = Math.max(Math.ceil(most / 2), most - peers6.length);
+  return [...peers4.slice(0, room4), ...peers6].slice(0, most);
 }

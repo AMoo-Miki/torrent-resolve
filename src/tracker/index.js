@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { announceUdp } from './udp-tracker.js';
 import { announceHttp } from './http-tracker.js';
 import { Places } from './places.js';
@@ -27,6 +28,9 @@ const RETRY_JITTER = 0.1;
 // Each announce holds a socket, and a stranger chose how many trackers a magnet names and which.
 // Those share this many places, so that they cannot hold up everything else.
 const MAX_MAGNET_ANNOUNCES = 50;
+// A reply can name thousands, and many trackers can answer at once. So the peers of replies longer
+// than this are handed on in portions, one in each turn of the event loop, whichever tracker's it is.
+const PEERS_PER_TURN = 500;
 
 /**
  * @typedef {Object} AnnounceOpts
@@ -105,6 +109,8 @@ export class TrackerClient extends EventEmitter {
     this._timers = new Map();
     /** @type {Map<string, number>} how often in a row each tracker has failed */
     this._failures = new Map();
+    /** @type {Promise<void>} the turn of the event loop that the last portion in line waits for */
+    this._lastTurn = Promise.resolve();
   }
 
   start() {
@@ -199,16 +205,29 @@ export class TrackerClient extends EventEmitter {
       throw Object.assign(error, { retryAfterMs: Number.POSITIVE_INFINITY });
     }
 
-    if (!this._destroyed) {
-      // A caller's tracker may be a public one that anyone runs, whose peers are a stranger's word.
-      const byCaller = opts.byCaller && result.local;
-      for (const peer of result.peers) {
-        this._emitPeer(peer, url, byCaller);
-      }
-    }
+    // A caller's tracker may be a public one that anyone runs, whose peers are a stranger's word.
+    await this._emitPeers(result.peers, url, opts.byCaller && result.local);
 
     if (this._reannounceIntervalMsOverride != null) return this._reannounceIntervalMsOverride;
     return clampReannounceIntervalMs(result.interval, this._reannounceClampMs);
+  }
+
+  /**
+   * Emits the peers of one reply, until the client is destroyed. Those of a long one wait in line with
+   * the long replies of other trackers, which take turns.
+   * @param {Array<{host: string, port: number}>} peers
+   * @param {string} url - the tracker that named them
+   * @param {boolean} byCaller
+   */
+  async _emitPeers(peers, url, byCaller) {
+    for (let from = 0; from < peers.length; from += PEERS_PER_TURN) {
+      if (peers.length > PEERS_PER_TURN) {
+        this._lastTurn = this._lastTurn.then(() => nextTurn());
+        await this._lastTurn;
+      }
+      if (this._destroyed) return;
+      for (const peer of peers.slice(from, from + PEERS_PER_TURN)) this._emitPeer(peer, url, byCaller);
+    }
   }
 
   /**

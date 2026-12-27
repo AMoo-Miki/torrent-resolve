@@ -8,10 +8,16 @@
  */
 import { isIP } from 'node:net';
 import { hostKey } from './connections.js';
+import { maxPeersPerReply } from './peer-limits.js';
 
-const MAX_PER_SOURCE = 200;
-// Trackers are few, so each has its whole line. DHT nodes can be any number, and share this many.
+// The least that a line has room for, however few peers of one reply are used: a source names peers
+// in many replies.
+const MIN_PER_SOURCE = 200;
+// DHT nodes can be any number, and share this many.
 const MAX_FROM_NODES = 5_000;
+// A magnet can name a hundred trackers, so their lines have a limit together too. None is shortened
+// below the least that a line has room for.
+const MAX_FROM_TRACKERS = 50_000;
 // Neither new peers nor retries can keep the other from being tried.
 const RETRY_EVERY = 4;
 const MAX_USELESS_REMEMBERED = 5_000;
@@ -77,10 +83,13 @@ class SourceLine {
   new = new HostTurns();
   due = new HostTurns();
 
-  /** @param {string|undefined} source */
-  constructor(source) {
+  /**
+   * @param {string|undefined} source
+   * @param {LinesByLength} among - the lines whose limit this one counts towards
+   */
+  constructor(source, among) {
     this.source = source;
-    this.isNode = source !== undefined && isIP(source) !== 0;
+    this.among = among;
   }
 
   /** The peer it named first. */
@@ -89,26 +98,44 @@ class SourceLine {
   }
 }
 
-/** The lines of the DHT nodes by their length, so that the longest is found without a search. */
-class NodeLines {
+/**
+ * Lines that have a limit together, by their length, so that the longest is found without a search.
+ */
+class LinesByLength {
   /** @type {Set<SourceLine>[]} */
-  #byLength = Array.from({ length: MAX_PER_SOURCE + 1 }, () => new Set());
+  #byLength = [];
   #longest = 0;
   // How much the lines hold together.
-  total = 0;
+  #total = 0;
+  #most;
+  #spared;
 
-  get longest() {
-    return /** @type {SourceLine} */ (this.#byLength[this.#longest].values().next().value);
+  /**
+   * @param {number} most - how much they may hold together
+   * @param {number} spared - a line no longer than this gives up nothing, even if they hold more
+   */
+  constructor(most, spared) {
+    this.#most = most;
+    this.#spared = spared;
+  }
+
+  /** @returns {SourceLine|undefined} the line that has to give up a peer, if one has to */
+  get overfull() {
+    if (this.#total <= this.#most || this.#longest <= this.#spared) return undefined;
+    return this.#byLength[this.#longest].values().next().value;
   }
 
   /** @param {SourceLine} line @param {number} before - its length until now */
   resized(line, before) {
     const after = line.named.size;
-    this.total += after - before;
-    this.#byLength[before].delete(line);
-    if (after > 0) this.#byLength[after].add(line);
+    this.#total += after - before;
+    this.#byLength[before]?.delete(line);
+    if (after > 0) {
+      this.#byLength[after] ??= new Set();
+      this.#byLength[after].add(line);
+    }
     this.#longest = Math.max(this.#longest, after);
-    while (this.#longest > 0 && this.#byLength[this.#longest].size === 0) this.#longest -= 1;
+    while (this.#longest > 0 && !this.#byLength[this.#longest]?.size) this.#longest -= 1;
   }
 }
 
@@ -123,7 +150,10 @@ export class PeerQueue {
   #peers = new Map();
   /** @type {Map<string|undefined, SourceLine>} */
   #lines = new Map();
-  #nodeLines = new NodeLines();
+  #nodeLines = new LinesByLength(MAX_FROM_NODES, 0);
+  #trackerLines = new LinesByLength(MAX_FROM_TRACKERS, MIN_PER_SOURCE);
+  // Fixed for the life of the queue: what a lower setting left no room for would be lost.
+  #maxPerSource = Math.max(MIN_PER_SOURCE, maxPeersPerReply());
   /** The lines in which something waits, the next in turn first. */
   #turns = { new: /** @type {Set<SourceLine>} */ (new Set()), due: /** @type {Set<SourceLine>} */ (new Set()) };
   /**
@@ -150,19 +180,20 @@ export class PeerQueue {
     const address = addressOf({ host, port });
     let peer = this.#peers.get(address);
     if (peer?.state === 'useless') return false;
-    const line = this.#lines.get(source) ?? new SourceLine(source);
+    const line = this.#lines.get(source) ?? this.#newLine(source);
     if (peer?.lines.has(line)) return false;
 
     if (!peer) {
       peer = { host, port, hostKey: hostKey(host), state: 'new', failures: 0, lines: new Set() };
       this.#peers.set(address, peer);
     }
-    if (line.named.size === MAX_PER_SOURCE) this.#drop(line);
+    if (line.named.size === this.#maxPerSource) this.#drop(line);
     this.#lines.set(source, line);
     peer.lines.add(line);
     line.named.add(peer);
-    if (line.isNode) this.#nodeLines.resized(line, line.named.size - 1);
-    if (this.#nodeLines.total > MAX_FROM_NODES) this.#drop(this.#nodeLines.longest);
+    line.among.resized(line, line.named.size - 1);
+    const overfull = line.among.overfull;
+    if (overfull) this.#drop(overfull);
     return this.#wait(peer, line);
   }
 
@@ -225,6 +256,12 @@ export class PeerQueue {
     this.#peers.delete(addressOf(oldest));
   }
 
+  /** @param {string|undefined} source - a DHT node if it is an IP address, and else a tracker */
+  #newLine(source) {
+    const isNode = source !== undefined && isIP(source) !== 0;
+    return new SourceLine(source, isNode ? this.#nodeLines : this.#trackerLines);
+  }
+
   /** @param {QueuedPeer} peer @param {SourceLine} line @returns {boolean} whether it waits */
   #wait(peer, line) {
     if (peer.state !== 'new' && peer.state !== 'due') return false;
@@ -281,7 +318,7 @@ export class PeerQueue {
     this.#stopWaiting(peer, [line]);
     peer.lines.delete(line);
     line.named.delete(peer);
-    if (line.isNode) this.#nodeLines.resized(line, line.named.size + 1);
+    line.among.resized(line, line.named.size + 1);
     if (line.named.size === 0) this.#lines.delete(line.source);
   }
 

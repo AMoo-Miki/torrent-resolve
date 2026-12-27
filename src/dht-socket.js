@@ -9,7 +9,8 @@ import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import { isAllowedAddress } from './address-rules.js';
 import { decodeSmall, findKeys, readBytes } from './bencode.js';
-import { MAX_PEERS_PER_REPLY, startOfRun } from './tracker/compact-peers.js';
+import { maxPeersPerReply } from './peer-limits.js';
+import { startOfRun } from './tracker/compact-peers.js';
 
 const QUERY_LIFETIME_MS = 5_000;
 const MAX_OPEN_QUERIES = 5_000;
@@ -162,7 +163,7 @@ function valuesEntry(values) {
   const peers = values.filter((value) => isString(value) && value.length === PEER_BYTES);
   if (peers.length === 0) return [];
   const start = startOfRun(peers.length);
-  const taken = Array.from({ length: Math.min(peers.length, MAX_PEERS_PER_REPLY) }, (_, n) =>
+  const taken = Array.from({ length: Math.min(peers.length, maxPeersPerReply()) }, (_, n) =>
     encodeString(peers[(start + n) % peers.length]),
   );
   return [ascii('6:valuesl'), ...taken, ascii('e')];

@@ -50,6 +50,10 @@ const e = parseMagnet('magnet:?xt=urn:btih:...')
 // Optional. The most peer connections open at once, over the whole program. 1,000 by default.
 configure({ maxConnections: 1000 })
 
+// Optional. The most peers used of one reply of a tracker or DHT node, 200 by default. Once set,
+// trackers are also asked for that many, instead of 50.
+configure({ maxPeersPerReply: 500 })
+
 // Optional. Closes the shared DHT socket so a one-shot script can exit.
 await shutdownSharedDht()
 ```
@@ -162,8 +166,9 @@ Like `resolveMagnet`, it skips a parameter whose value has an `=` that isn't wri
 
 Calls for the same torrent with equal trackers and `userAgent` share one search while it is young:
 for 60 seconds from its start, or 15 if nobody has named a peer yet. A call that joins doesn't ask
-the trackers again. Each call gets its own copy of the result and keeps its own time limit, and
-cancelling one leaves the others running.
+the trackers again. Changing what `configure` sets for addresses or for peers per reply ends the
+joining of earlier searches. Each call gets its own copy of the result and keeps its own time limit,
+and cancelling one leaves the others running.
 
 ## Why magnets have no `created`
 
@@ -254,7 +259,22 @@ magnet's own trackers are asked at once and the rest wait their turn; the ones y
 wait for that. And a tracker's name is looked up once and remembered for a few minutes, only a few
 at a time, so slow names can delay other trackers, mostly those of the same lookup.
 
-From one tracker reply at most 200 peers are used, and only those given as an IP address.
+### How many peers of a reply are used
+
+From one reply of a tracker or DHT node at most 200 peers are used, and only those given as an IP
+address. `configure({ maxPeersPerReply })` changes the number, to a whole number from 1 to 5,000.
+Trackers are asked for 50 peers until you set it, and for as many as you set from then on. Once set
+it can't be unset: setting it to 200 has trackers asked for 200, not 50. A tracker may refuse a very
+high number. A DHT node's reply with more than about 2,000 entries is ignored whole.
+
+UDP trackers are asked for at most 200 peers, or 60 over IPv6, so that their reply fits in one packet.
+`configure({ maxPeersPerUdpRequest })` replaces both limits, with a whole number from 1 to 5,000; over
+IPv6 never more than 3,600 are asked for. It is only a limit, so it raises nothing without
+`maxPeersPerReply`. A higher number is at your own risk: a larger reply is sent in fragments, which
+some networks drop, and a tracker whose reply gets lost looks like one that doesn't answer.
+
+Both settings hold from the next reply or request on. A call made after a change starts a search of
+its own.
 
 **`resolveTorrentFile` takes only an `https:` URL** and rejects `http:`, `file:` and everything
 else. Redirects are followed, but only to `https:`: a download can't be checked against an infohash,

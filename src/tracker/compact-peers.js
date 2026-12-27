@@ -1,5 +1,4 @@
-/** The most peers taken from one reply. A reply can name hundreds of thousands. */
-export const MAX_PEERS_PER_REPLY = 200;
+import { maxPeersPerReply } from '../peer-limits.js';
 
 /** @typedef {(count: number) => number} ChooseStart picks one of `count` entries, from 0 up */
 
@@ -14,7 +13,7 @@ const atRandom = (count) => Math.floor(Math.random() * count);
  * @returns {number}
  */
 export function startOfRun(count, chooseStart = atRandom) {
-  return count > MAX_PEERS_PER_REPLY ? chooseStart(count) : 0;
+  return count > maxPeersPerReply() ? chooseStart(count) : 0;
 }
 
 /**
@@ -24,7 +23,7 @@ export function startOfRun(count, chooseStart = atRandom) {
  * goes on from the first after the last.
  * @param {Uint8Array} buf
  * @param {ChooseStart} [chooseStart]
- * @returns {Array<{host: string, port: number}>} at most `MAX_PEERS_PER_REPLY` peers
+ * @returns {Array<{host: string, port: number}>} at most `maxPeersPerReply()` peers
  */
 export function decodeCompactPeers4(buf, chooseStart) {
   if (buf.length % 6 !== 0) {
@@ -41,7 +40,7 @@ export function decodeCompactPeers4(buf, chooseStart) {
  * A longer list than is taken is treated as for IPv4.
  * @param {Uint8Array} buf
  * @param {ChooseStart} [chooseStart]
- * @returns {Array<{host: string, port: number}>} at most `MAX_PEERS_PER_REPLY` peers
+ * @returns {Array<{host: string, port: number}>} at most `maxPeersPerReply()` peers
  */
 export function decodeCompactPeers6(buf, chooseStart) {
   if (buf.length % 18 !== 0) {
@@ -59,7 +58,7 @@ export function decodeCompactPeers6(buf, chooseStart) {
 function decodeRun(buf, entryBytes, hostAt, chooseStart) {
   const count = buf.length / entryBytes;
   const start = startOfRun(count, chooseStart);
-  return Array.from({ length: Math.min(count, MAX_PEERS_PER_REPLY) }, (_, n) => {
+  return Array.from({ length: Math.min(count, maxPeersPerReply()) }, (_, n) => {
     const at = ((start + n) % count) * entryBytes;
     const port = (buf[at + entryBytes - 2] << 8) | buf[at + entryBytes - 1];
     return { host: hostAt(buf, at), port };
