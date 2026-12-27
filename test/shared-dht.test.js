@@ -7,6 +7,9 @@ import path from 'node:path';
 import { getSharedDht, shutdownSharedDht } from '../src/shared-dht.js';
 import { configure, createConnectionShare, leaveHalfMade } from '../src/connections.js';
 import { FakeSocket, settle, watch } from './helpers/fake-socket.js';
+import { keepOffTheNetwork, stubNode, until } from './helpers/dht-stub.js';
+
+keepOffTheNetwork();
 
 // getSharedDht/shutdownSharedDht share module-level singleton state, so every test must leave
 // it clean for the next one — hence the unconditional afterEach below, on top of each test's
@@ -30,6 +33,13 @@ function listenForOnePacket() {
       resolve({ port, received, close: () => new Promise((r) => socket.close(r)) });
     });
   });
+}
+
+/** Opens the shared DHT and waits until its table holds `node`, so that there is something to save. */
+async function openKnowing(node, dhtCacheFile) {
+  const { host, port } = node;
+  const dht = await getSharedDht({ dhtCacheFile, dhtBootstrapNodes: [{ host, port }] });
+  await until(() => dht.toJSON().nodes.length === 1, 'the node to be added');
 }
 
 test('creates a DHT instance and reuses the same singleton on subsequent calls', async () => {
@@ -114,18 +124,36 @@ test('dhtCacheFile nodes are actually pinged — a loopback listener observes an
 
 test('shutdownSharedDht persists the routing table to dhtCacheFile atomically', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'torrent-resolve-dht-'));
+  const node = await stubNode();
   try {
     const dhtCacheFile = path.join(dir, 'cache.json');
-    await getSharedDht({ dhtCacheFile });
+    await writeFile(dhtCacheFile, 'an older one', 'utf8');
+    await openKnowing(node, dhtCacheFile);
     await shutdownSharedDht();
 
     const raw = await readFile(dhtCacheFile, 'utf8');
     const parsed = JSON.parse(raw);
-    assert.ok(Array.isArray(parsed.nodes));
+    assert.deepEqual(
+      parsed.nodes.map(({ host, port }) => ({ host, port })),
+      [{ host: node.host, port: node.port }],
+    );
 
     // No leftover temp file from the atomic write — only the final renamed file should remain.
     const entries = await readdir(dir);
     assert.deepEqual(entries, ['cache.json']);
+  } finally {
+    await node.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('shutdownSharedDht writes a file that does not exist yet, even with an empty table', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'torrent-resolve-dht-'));
+  try {
+    const dhtCacheFile = path.join(dir, 'cache.json');
+    await getSharedDht({ dhtCacheFile });
+    await shutdownSharedDht();
+    assert.deepEqual(JSON.parse(await readFile(dhtCacheFile, 'utf8')), { nodes: [] });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -144,11 +172,12 @@ test('a persist failure at the rename step cleans up its temp file and still let
   // file in the same directory) but makes the rename-into-place fail — the one path that
   // exercises persistDhtCache's own unlink-then-rethrow cleanup, distinct from a write failure.
   const dir = await mkdtemp(path.join(tmpdir(), 'torrent-resolve-dht-'));
+  const node = await stubNode();
   try {
     const dhtCacheFile = path.join(dir, 'is-a-directory');
     await mkdir(dhtCacheFile);
 
-    await getSharedDht({ dhtCacheFile });
+    await openKnowing(node, dhtCacheFile);
     await shutdownSharedDht(); // must not throw, despite the rename failure
 
     const entries = await readdir(dir);
@@ -156,6 +185,7 @@ test('a persist failure at the rename step cleans up its temp file and still let
     // must have been cleaned up, not left behind.
     assert.deepEqual(entries, ['is-a-directory']);
   } finally {
+    await node.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

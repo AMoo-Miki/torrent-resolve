@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { TrackerClient } from './tracker/index.js';
+import { listenForDhtPeers } from './dht-peers.js';
 import { USER_AGENT as DEFAULT_USER_AGENT } from './client-identity.js';
 
 const DHT_RELOOKUP_INTERVAL_MS = 15_000;
@@ -32,8 +33,8 @@ export class PeerDiscovery extends EventEmitter {
     this.userAgent = userAgent;
 
     this._seen = new Set();
-    /** @type {((peer: {host: string, port: number}, infoHashBuf: Buffer) => void)|null} */
-    this._dhtPeerListener = null;
+    /** @type {(() => void)|null} */
+    this._stopDhtPeers = null;
     /** @type {NodeJS.Timeout|null} */
     this._dhtInterval = null;
     this._tracker = null;
@@ -41,11 +42,7 @@ export class PeerDiscovery extends EventEmitter {
   }
 
   start() {
-    this._dhtPeerListener = (peer, infoHashBuf) => {
-      if (infoHashBuf.toString('hex') !== this.infoHash) return;
-      this._emitPeer(peer);
-    };
-    this._dht.on('peer', this._dhtPeerListener);
+    this._stopDhtPeers = listenForDhtPeers(this._dht, this.infoHash, (peer) => this._emitPeer(peer));
     this._lookupDht();
     this._dhtInterval = setInterval(() => this._lookupDht(), DHT_RELOOKUP_INTERVAL_MS);
     this._dhtInterval.unref?.();
@@ -85,7 +82,7 @@ export class PeerDiscovery extends EventEmitter {
   destroy() {
     if (this._destroyed) return;
     this._destroyed = true;
-    if (this._dht && this._dhtPeerListener) this._dht.removeListener('peer', this._dhtPeerListener);
+    this._stopDhtPeers?.();
     if (this._dhtInterval) clearInterval(this._dhtInterval);
     if (this._tracker) this._tracker.destroy();
     this.removeAllListeners();
