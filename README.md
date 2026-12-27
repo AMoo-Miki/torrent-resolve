@@ -135,8 +135,9 @@ library changes behavior based on it.
 
 `trackers` is the list actually used for discovery: the magnet's own announce URLs plus
 `opts.trackers`, minus `opts.denylist` and anything with an unsupported scheme. It records what
-was attempted, not what responded. There is no liveness filtering. On `resolveTorrentFile` it's
-just the announce list embedded in the file.
+was attempted, not what responded. There is no liveness filtering. At most 100 of the magnet's own
+URLs are used; the ones you pass in are never dropped, and are listed the way you wrote them. On `resolveTorrentFile` it's just the
+announce list embedded in the file.
 
 ## Trust model
 
@@ -178,7 +179,9 @@ much slower schedule, because the retry budget lives a level above.
 **Each tracker is re-announced on its own clock**, timed from the `interval` that tracker
 returned, clamped to between 60 seconds and 30 minutes, defaulting to 30 minutes if it didn't
 send one. A tracker asking for 1800 seconds gets announced about once per session rather than
-dozens of times. A slow or dead tracker delays only its own next announce.
+dozens of times. A slow or dead tracker delays only its own next announce, except that at most 50 of
+a magnet's own trackers are asked at once and the rest wait their turn. The ones you pass in never
+wait for that.
 
 **`resolveTorrentFile` is HTTPS only** and rejects `http:`, `file:` and everything else. It
 streams the body with a 4 MB cap (`opts.maxBytes` to change it) and aborts rather than buffering

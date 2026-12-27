@@ -3,4 +3,3 @@
 // internal implementation details, not part of this library's public API, so it's not worth
 // maintaining hand-written shapes for someone else's package here.
 declare module 'bittorrent-dht';
-declare module 'magnet-uri';

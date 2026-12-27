@@ -16,15 +16,17 @@ export class PeerDiscovery extends EventEmitter {
    * @param {any} opts.dht - the already-resolved shared warm DHT singleton (untyped: 'bittorrent-dht' ships no types)
    * @param {string} opts.infoHash - lowercase 40-char hex
    * @param {string[]} opts.trackers
+   * @param {string[]} [opts.magnetTrackers] - those of `trackers` that only a magnet named
    * @param {Buffer} opts.peerId
    * @param {number} opts.port - informational only; this library never listens for incoming connections
    * @param {string} [opts.userAgent]
    */
-  constructor({ dht, infoHash, trackers, peerId, port, userAgent = DEFAULT_USER_AGENT }) {
+  constructor({ dht, infoHash, trackers, magnetTrackers = [], peerId, port, userAgent = DEFAULT_USER_AGENT }) {
     super();
     this._dht = dht;
     this.infoHash = infoHash;
     this.trackers = trackers;
+    this.magnetTrackers = magnetTrackers;
     this.peerId = peerId;
     this.port = port;
     this.userAgent = userAgent;
@@ -53,6 +55,7 @@ export class PeerDiscovery extends EventEmitter {
         infoHash: this.infoHash,
         peerId: this.peerId,
         announce: this.trackers,
+        magnetTrackers: this.magnetTrackers,
         port: this.port,
         userAgent: this.userAgent,
       });

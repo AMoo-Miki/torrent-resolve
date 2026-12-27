@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { resolveByInfoHash, resolveInfoHash, resolveMagnet } from '../src/resolve-magnet.js';
+import { resolveByInfoHash, resolveInfoHash, resolveMagnet, resolveMagnetWith } from '../src/resolve-magnet.js';
 import { configure, createConnectionShare } from '../src/connections.js';
 import { mockClock } from './helpers/mock-clock.js';
 import { TorrentTimeoutError, TorrentResolveError } from '../src/errors.js';
@@ -243,6 +243,11 @@ test('resolveMagnet rejects anything but a string with a short TorrentResolveErr
       return true;
     });
   }
+});
+
+test('resolveMagnet hands its options on', async () => {
+  const magnet = `magnet:?xt=urn:btih:${'a'.repeat(40)}`;
+  await assert.rejects(resolveMagnet(magnet, { timeoutSeconds: -1 }), /Invalid timeoutSeconds/);
 });
 
 test('resolveInfoHash requires a non-empty trackers array', async () => {
@@ -632,4 +637,89 @@ test('returns the infohash that was asked for, though the copy of the metadata i
   discovery.emit('peer', { host: 'peer', port: 1 });
 
   assert.equal((await promise).infoHash, infoHash);
+});
+
+/** Deps whose discovery records what it is given. One peer hands over `metadata`, if there is any. */
+function recordingDeps(metadata) {
+  const made = [];
+  const deps = {
+    getSharedDht: async () => makeFakeDht(),
+    PeerDiscovery: class extends FakePeerDiscovery {
+      constructor(args) {
+        super(args);
+        made.push(args);
+      }
+      start() {
+        if (metadata) this.emit('peer', { host: 'peer', port: 1 });
+      }
+    },
+    fetchMetadataFromPeer: releasingSlot(async () => metadata),
+  };
+  return { deps, made };
+}
+
+/** @param {number} count */
+const trParams = (count) => Array.from({ length: count }, (_unused, i) => `&tr=udp://magnet-${i}:1`).join('');
+
+test("the magnet's and the caller's trackers reach discovery and the result, the magnet's marked", async () => {
+  const { buffer } = buildMetadataOnlyFixture({ name: 'listed.iso' });
+  const { deps, made } = recordingDeps(buffer);
+  const magnet = `magnet:?xt=urn:btih:${VALID_HASH}${trParams(120)}`;
+  // Anything that can be iterated works, even if only once.
+  const trackers = ['udp://caller:1', 'udp://magnet-110:1', 'udp://magnet-0:1'].values();
+
+  const result = await resolveMagnetWith(magnet, { trackers: /** @type {any} */ (trackers), timeoutSeconds: 5 }, deps);
+
+  const magnetOnly = Array.from({ length: 100 }, (_unused, i) => `udp://magnet-${i + 1}:1`);
+  const listed = ['udp://magnet-0:1', ...magnetOnly, 'udp://magnet-110:1', 'udp://caller:1'];
+  assert.deepEqual(made[0].trackers, listed);
+  assert.deepEqual(made[0].magnetTrackers, magnetOnly);
+  assert.deepEqual(result.trackers, listed);
+});
+
+test("a magnet that names the caller's tracker in another way does not change it", async () => {
+  const own = 'http://tracker.example/PassKey/announce';
+  for (const copy of [`%C2%A0${own}`, own.toLowerCase()]) {
+    const { deps, made } = recordingDeps();
+    const magnet = `magnet:?xt=urn:btih:${VALID_HASH}&tr=${copy}`;
+    await assert.rejects(
+      resolveMagnetWith(magnet, { trackers: [own], timeoutSeconds: 0.01 }, deps),
+      TorrentTimeoutError,
+    );
+    assert.deepEqual(made[0].trackers, [own]);
+    assert.deepEqual(made[0].magnetTrackers, []);
+  }
+});
+
+test("a magnet's dn reaches untrustedName as a string, and is null when there is none", async () => {
+  const name = async (/** @type {string} */ params) => {
+    const { deps } = recordingDeps();
+    const magnet = `magnet:?xt=urn:btih:${VALID_HASH}${params}`;
+    const error = await resolveMagnetWith(magnet, { timeoutSeconds: 0.01 }, deps).catch((reason) => reason);
+    assert.ok(error instanceof TorrentTimeoutError);
+    return error.untrustedName;
+  };
+  assert.equal(await name('&dn=one&dn=two'), 'one');
+  assert.equal(await name('&dn='), '');
+  assert.equal(await name(''), null);
+});
+
+test('resolveMagnetWith rejects what resolveMagnet rejects', async () => {
+  const { deps, made } = recordingDeps();
+  for (const input of [5, 'magnet:?', `magnet:?infoHash=${VALID_HASH}`]) {
+    await assert.rejects(resolveMagnetWith(/** @type {any} */ (input), {}, deps), TorrentResolveError);
+  }
+  assert.equal(made.length, 0);
+});
+
+test('a bare infohash, which has no trackers of its own, marks none', async () => {
+  const { deps, made } = recordingDeps();
+  const args = {
+    infoHash: VALID_HASH,
+    magnetAnnounce: [],
+    untrustedName: null,
+    opts: { timeoutSeconds: 0.01, trackers: ['udp://caller:1'] },
+  };
+  await assert.rejects(resolveByInfoHash(args, deps), TorrentTimeoutError);
+  assert.deepEqual(made[0].magnetTrackers, []);
 });

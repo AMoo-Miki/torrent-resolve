@@ -51,8 +51,7 @@
     "commit-msg": "node scripts/check-commit-msg.js \"$1\""
   },
   "dependencies": {
-    "bittorrent-dht": "^11.0.12",
-    "magnet-uri": "^7.0.10"
+    "bittorrent-dht": "^11.0.12"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",
@@ -60,6 +59,7 @@
     "bencode": "^4.0.1",
     "bittorrent-protocol": "^5.0.9",
     "c8": "^12.0.0",
+    "magnet-uri": "^7.0.10",
     "simple-git-hooks": "^2.14.0",
     "typescript": "^7.1.2",
     "ut_metadata": "^5.0.1"

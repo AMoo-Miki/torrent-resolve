@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { announceUdp } from './udp-tracker.js';
 import { announceHttp } from './http-tracker.js';
+import { Places } from './places.js';
 
 // Trackers ask for a re-announce cadence via the `interval` field in their announce response
 // (BEP 3 / BEP 15, in seconds) — typically 1800s. A single global timer, shared across every
@@ -16,6 +17,9 @@ const MAX_REANNOUNCE_INTERVAL_MS = 30 * 60_000; // ceiling
 // failed (nothing to read one from either way). Matches upstream bittorrent-tracker's
 // DEFAULT_ANNOUNCE_INTERVAL.
 const DEFAULT_REANNOUNCE_INTERVAL_MS = 30 * 60_000;
+// Each announce holds a socket, and a stranger chose how many trackers a magnet names and which.
+// Those share this many places, so that they cannot hold up everything else.
+const MAX_MAGNET_ANNOUNCES = 50;
 
 /**
  * @typedef {Object} AnnounceOpts
@@ -35,6 +39,9 @@ const DEFAULT_REANNOUNCE_INTERVAL_MS = 30 * 60_000;
  * tracker only ever delays itself, and a tracker that asked for a long interval isn't hammered
  * at some shorter one anyway. Peers are deduped across trackers.
  *
+ * The exception is the trackers named in `magnetTrackers`: at most `MAX_MAGNET_ANNOUNCES` of them
+ * are being announced to at once, and an announce that is due waits its turn.
+ *
  * Emits:
  *  - `'peer'` — `{host: string, port: number}`, emitted as each tracker's response arrives,
  *    deduped across trackers and across re-announces
@@ -46,6 +53,7 @@ export class TrackerClient extends EventEmitter {
    * @param {string} opts.infoHash - lowercase 40-char hex
    * @param {Buffer} opts.peerId - 20 raw bytes
    * @param {string[]} opts.announce - tracker announce URLs
+   * @param {string[]} [opts.magnetTrackers] - those of `announce` that only a magnet named
    * @param {number} opts.port
    * @param {string} [opts.userAgent]
    * @param {number} [opts.reannounceIntervalMs] - test-only: when set, every tracker
@@ -58,11 +66,22 @@ export class TrackerClient extends EventEmitter {
    *   observed on a fast, distinguishable cadence in a test. Production code never sets this;
    *   the real bounds are MIN/MAX/DEFAULT_REANNOUNCE_INTERVAL_MS below.
    */
-  constructor({ infoHash, peerId, announce, port, userAgent, reannounceIntervalMs, reannounceClampMs }) {
+  constructor({
+    infoHash,
+    peerId,
+    announce,
+    magnetTrackers = [],
+    port,
+    userAgent,
+    reannounceIntervalMs,
+    reannounceClampMs,
+  }) {
     super();
     this._infoHashBuf = Buffer.from(infoHash, 'hex');
     this._peerId = peerId;
     this._announceUrls = announce;
+    this._magnetTrackers = new Set(magnetTrackers);
+    this._magnetPlaces = new Places(MAX_MAGNET_ANNOUNCES);
     this._port = port;
     this._userAgent = userAgent;
     this._reannounceIntervalMsOverride = reannounceIntervalMs;
@@ -90,16 +109,25 @@ export class TrackerClient extends EventEmitter {
   _scheduleAnnounce(url, delayMs) {
     if (this._destroyed) return;
     const timer = setTimeout(() => {
-      this._announceOne(url).then(
-        (nextDelayMs) => this._scheduleAnnounce(url, nextDelayMs),
-        (err) => {
-          if (!this._destroyed) this.emit('warning', err instanceof Error ? err : new Error(String(err)));
-          this._scheduleAnnounce(url, this._reannounceIntervalMsOverride ?? DEFAULT_REANNOUNCE_INTERVAL_MS);
-        },
-      );
+      if (this._magnetTrackers.has(url)) this._magnetPlaces.run(() => this._announceAndReschedule(url));
+      else this._announceAndReschedule(url);
     }, delayMs);
     timer.unref?.();
     this._timers.set(url, timer);
+  }
+
+  /**
+   * @param {string} url
+   * @returns {Promise<void>} settles when this announce has ended, however it ended
+   */
+  _announceAndReschedule(url) {
+    return this._announceOne(url).then(
+      (nextDelayMs) => this._scheduleAnnounce(url, nextDelayMs),
+      (err) => {
+        if (!this._destroyed) this.emit('warning', err instanceof Error ? err : new Error(String(err)));
+        this._scheduleAnnounce(url, this._reannounceIntervalMsOverride ?? DEFAULT_REANNOUNCE_INTERVAL_MS);
+      },
+    );
   }
 
   /**
@@ -167,6 +195,7 @@ export class TrackerClient extends EventEmitter {
     this._destroyed = true;
     for (const timer of this._timers.values()) clearTimeout(timer);
     this._timers.clear();
+    this._magnetPlaces.clear();
     this._controller.abort();
     this.removeAllListeners();
   }

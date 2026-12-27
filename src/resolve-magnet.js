@@ -2,7 +2,7 @@ import { parseMagnet } from './parse-magnet.js';
 import { parseInfoBuffer } from './parse-torrent-buffer.js';
 import { assertValidInfoHash, assertValidTimeoutSeconds } from './validate.js';
 import { TorrentResolveError, TorrentTimeoutError } from './errors.js';
-import { buildTrackerList } from './trackers.js';
+import { buildTrackerList, magnetOnlyTrackers } from './trackers.js';
 import { generatePeerId } from './client-identity.js';
 import { getSharedDht } from './shared-dht.js';
 import { PeerDiscovery } from './peer-discovery.js';
@@ -37,8 +37,8 @@ const defaultDeps = { getSharedDht, PeerDiscovery, fetchMetadataFromPeer };
  *   this call itself was resolved.
  * @property {string[]} trackers - the enriched tracker list actually used for discovery: the
  *   magnet's own announce list plus opts.trackers, minus opts.denylist and invalid-scheme
- *   entries (see trackers.js). Reflects what was attempted, not which trackers actually
- *   responded — no liveness filtering is done.
+ *   entries, with at most 100 that only the magnet names (see trackers.js). Reflects what was
+ *   attempted, not which trackers actually responded — no liveness filtering is done.
  */
 
 /**
@@ -58,6 +58,17 @@ const defaultDeps = { getSharedDht, PeerDiscovery, fetchMetadataFromPeer };
  * @returns {Promise<MagnetTorrentInfo>}
  */
 export async function resolveMagnet(magnetUri, opts = {}) {
+  return resolveMagnetWith(magnetUri, opts);
+}
+
+/**
+ * `resolveMagnet` with its collaborators passed in, so that tests can replace them.
+ * @param {string} magnetUri
+ * @param {TrackerOptions} [opts]
+ * @param {typeof defaultDeps} [deps]
+ * @returns {Promise<MagnetTorrentInfo>}
+ */
+export async function resolveMagnetWith(magnetUri, opts = {}, deps = defaultDeps) {
   if (typeof magnetUri !== 'string') {
     throw new TorrentResolveError(`Invalid magnet URI: expected a string, got ${typeof magnetUri}`);
   }
@@ -68,12 +79,15 @@ export async function resolveMagnet(magnetUri, opts = {}) {
     throw new TorrentResolveError(`Invalid magnet URI: ${JSON.stringify(magnetUri)}`, { cause });
   }
 
-  return resolveByInfoHash({
-    infoHash: assertValidInfoHash(parsed.infoHash),
-    magnetAnnounce: parsed.announce,
-    untrustedName: parsed.dn ?? null,
-    opts,
-  });
+  return resolveByInfoHash(
+    {
+      infoHash: assertValidInfoHash(parsed.infoHash),
+      magnetAnnounce: parsed.announce,
+      untrustedName: parsed.dn ?? null,
+      opts,
+    },
+    deps,
+  );
 }
 
 /**
@@ -110,9 +124,11 @@ export async function resolveInfoHash(hash, opts) {
  */
 export async function resolveByInfoHash({ infoHash, magnetAnnounce, untrustedName, opts }, deps = defaultDeps) {
   const timeoutSeconds = assertValidTimeoutSeconds(opts.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS);
+  // Read once: it is needed twice, and not everything that can be iterated can be iterated again.
+  const extraTrackers = [...(opts.trackers ?? [])];
   const trackerList = buildTrackerList({
     magnetAnnounce,
-    extraTrackers: opts.trackers ?? [],
+    extraTrackers,
     denylist: opts.denylist ?? [],
   });
 
@@ -127,6 +143,7 @@ export async function resolveByInfoHash({ infoHash, magnetAnnounce, untrustedNam
     dht,
     infoHash,
     trackers: trackerList,
+    magnetTrackers: magnetOnlyTrackers(trackerList, extraTrackers),
     peerId,
     port,
     userAgent: opts.userAgent,
