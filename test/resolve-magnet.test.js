@@ -2,10 +2,27 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { resolveByInfoHash, resolveInfoHash } from '../src/resolve-magnet.js';
+import { configure, createConnectionShare } from '../src/connections.js';
+import { mockClock } from './helpers/mock-clock.js';
 import { TorrentTimeoutError, TorrentResolveError } from '../src/errors.js';
 import { buildMetadataOnlyFixture } from './helpers/fixtures.js';
+import { settle, watch } from './helpers/fake-socket.js';
 
 const VALID_HASH = 'a'.repeat(40);
+
+/**
+ * Wraps a fake fetchMetadataFromPeer so that it releases its slot when it settles, as the real one
+ * does.
+ */
+function releasingSlot(fetch) {
+  return async (peer, infoHash, peerId, opts) => {
+    try {
+      return await fetch(peer, infoHash, peerId, opts);
+    } finally {
+      opts.slot.release();
+    }
+  };
+}
 
 /** A fake PeerDiscovery: emits 'peer' events on demand via ._trigger(), destroy() is observable. */
 class FakePeerDiscovery extends EventEmitter {
@@ -68,14 +85,14 @@ test('resolves as soon as any peer succeeds, and tears down discovery + aborts o
         discoveryInstance = this;
       }
     },
-    fetchMetadataFromPeer: async (peer, _infoHash, _peerId, { signal }) => {
+    fetchMetadataFromPeer: releasingSlot(async (peer, _infoHash, _peerId, { signal }) => {
       abortedSignals.push(signal);
       if (peer.host === 'winner') return buffer;
       // loser peer: never resolves/rejects on its own — must be cancelled via abort
       return new Promise((_resolve, reject) => {
         signal.addEventListener('abort', () => reject(new Error('aborted')));
       });
-    },
+    }),
   };
 
   const resultPromise = resolveByInfoHash(
@@ -119,7 +136,7 @@ test('surfaces the BEP 27 private flag on the magnet/hash path too', async () =>
         discoveryInstance = this;
       }
     },
-    fetchMetadataFromPeer: async () => buffer,
+    fetchMetadataFromPeer: releasingSlot(async () => buffer),
   };
 
   const resultPromise = resolveByInfoHash(
@@ -173,10 +190,10 @@ test('a failing peer attempt does not abort the overall attempt — another peer
         discoveryInstance = this;
       }
     },
-    fetchMetadataFromPeer: async (peer) => {
+    fetchMetadataFromPeer: releasingSlot(async (peer) => {
       if (peer.host === 'bad') throw new Error('connection refused');
       return buffer;
-    },
+    }),
   };
 
   const resultPromise = resolveByInfoHash(
@@ -228,7 +245,7 @@ test('omitting timeoutSeconds does not throw synchronously — a default is appl
         discoveryInstance = this;
       }
     },
-    fetchMetadataFromPeer: async () => buffer,
+    fetchMetadataFromPeer: releasingSlot(async () => buffer),
   };
 
   const resultPromise = resolveByInfoHash(
@@ -240,4 +257,316 @@ test('omitting timeoutSeconds does not throw synchronously — a default is appl
 
   const result = await resultPromise;
   assert.equal(result.name, 'default-timeout.iso');
+});
+
+test('a peer that fails is retried, and can still win', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { buffer } = buildMetadataOnlyFixture({ name: 'second-try.iso' });
+  let discoveryInstance;
+  let attempts = 0;
+  const deps = {
+    getSharedDht: async () => makeFakeDht(),
+    PeerDiscovery: class extends FakePeerDiscovery {
+      constructor(args) {
+        super(args);
+        discoveryInstance = this;
+      }
+    },
+    fetchMetadataFromPeer: releasingSlot(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('ECONNRESET');
+      return buffer;
+    }),
+  };
+
+  const resultPromise = resolveByInfoHash(
+    { infoHash: VALID_HASH, magnetAnnounce: [], untrustedName: null, opts: { timeoutSeconds: 30 } },
+    deps,
+  );
+  await settle();
+  discoveryInstance.emit('peer', { host: 'busy', port: 1 }); // reported once, as real discovery does
+  await settle();
+  t.mock.timers.tick(4_999);
+  await settle();
+  assert.equal(attempts, 1);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(attempts, 2);
+  t.mock.timers.tick(30_000); // turns a missing retry into a timeout failure rather than a hang
+
+  assert.equal((await resultPromise).name, 'second-try.iso');
+});
+
+test('peer retries back off to one a minute, and stop once the budget is spent', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let discoveryInstance;
+  let seconds = 0;
+  const attemptedAt = [];
+  const deps = {
+    getSharedDht: async () => makeFakeDht(),
+    PeerDiscovery: class extends FakePeerDiscovery {
+      constructor(args) {
+        super(args);
+        discoveryInstance = this;
+      }
+    },
+    fetchMetadataFromPeer: releasingSlot(async () => {
+      attemptedAt.push(seconds);
+      throw new Error('ECONNREFUSED');
+    }),
+  };
+
+  const rejected = assert.rejects(
+    resolveByInfoHash(
+      { infoHash: VALID_HASH, magnetAnnounce: [], untrustedName: null, opts: { timeoutSeconds: 200 } },
+      deps,
+    ),
+    TorrentTimeoutError,
+  );
+  await settle();
+  discoveryInstance.emit('peer', { host: 'dead', port: 1 });
+  await settle();
+  // Runs well past the 200s budget, so a retry timer that survived teardown would show up.
+  while (seconds < 400) {
+    seconds += 1;
+    t.mock.timers.tick(1_000);
+    await settle();
+  }
+
+  await rejected;
+  assert.deepEqual(attemptedAt, [0, 5, 15, 35, 75, 135, 195]);
+});
+
+test('a pending peer retry does not keep the process alive after another peer wins', async () => {
+  const { buffer } = buildMetadataOnlyFixture({ name: 'winner.iso' });
+  const pendingTimers = () => process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
+  const before = pendingTimers();
+  let discoveryInstance;
+  const deps = {
+    getSharedDht: async () => makeFakeDht(),
+    PeerDiscovery: class extends FakePeerDiscovery {
+      constructor(args) {
+        super(args);
+        discoveryInstance = this;
+      }
+    },
+    fetchMetadataFromPeer: releasingSlot(async (peer) => {
+      if (peer.host === 'winner') return buffer;
+      throw new Error('ECONNREFUSED');
+    }),
+  };
+
+  const resultPromise = resolveByInfoHash(
+    { infoHash: VALID_HASH, magnetAnnounce: [], untrustedName: null, opts: { timeoutSeconds: 30 } },
+    deps,
+  );
+  await settle();
+  discoveryInstance.emit('peer', { host: 'dead', port: 1 });
+  await settle();
+  assert.equal(pendingTimers(), before + 2); // the overall budget, and the retry
+  discoveryInstance.emit('peer', { host: 'winner', port: 2 });
+
+  await resultPromise;
+  assert.equal(pendingTimers(), before);
+});
+
+/**
+ * Starts a lookup whose peers the test reports by hand. Each attempt is recorded and stays open
+ * until the test settles it, or the lookup ends.
+ */
+async function startLookup(timeoutSeconds) {
+  const attempts = [];
+  let discovery;
+  const deps = {
+    getSharedDht: async () => makeFakeDht(),
+    PeerDiscovery: class extends FakePeerDiscovery {
+      constructor(args) {
+        super(args);
+        discovery = this;
+      }
+    },
+    fetchMetadataFromPeer: (peer, _infoHash, _peerId, { signal, slot }) =>
+      new Promise((resolve, reject) => {
+        const end = (settlePromise, value) => {
+          slot?.release();
+          settlePromise(value);
+        };
+        signal.addEventListener('abort', () => end(reject, new Error('aborted')), { once: true });
+        attempts.push({
+          host: peer.host,
+          win: (buffer) => end(resolve, buffer),
+          fail: () => end(reject, new Error('ECONNREFUSED')),
+        });
+        if (signal.aborted) end(reject, new Error('aborted'));
+      }),
+  };
+  const result = resolveByInfoHash(
+    { infoHash: VALID_HASH, magnetAnnounce: [], untrustedName: null, opts: { timeoutSeconds } },
+    deps,
+  );
+  const outcome = watch(result);
+  await settle();
+  const report = (count, prefix = 'peer') => {
+    for (let i = 0; i < count; i++) discovery.emit('peer', { host: `${prefix}-${i}`, port: 1 });
+  };
+  return { attempts, report, outcome, result };
+}
+
+test('1,000 peers found at once are connected to 20 at a time, every 500 ms', async (t) => {
+  const advance = mockClock(t);
+  const lookup = await startLookup(30);
+  lookup.report(1_000);
+  await settle();
+  assert.equal(lookup.attempts.length, 20);
+  advance(499);
+  await settle();
+  assert.equal(lookup.attempts.length, 20);
+  advance(1);
+  await settle();
+  assert.equal(lookup.attempts.length, 40);
+  assert.deepEqual(
+    lookup.attempts.map((attempt) => attempt.host),
+    Array.from({ length: 40 }, (_unused, i) => `peer-${i}`),
+    'in the order they came',
+  );
+  advance(30_000);
+  await settle();
+  assert.equal(lookup.outcome.state, 'rejected');
+});
+
+test('places unused while nobody waited do not add up, and are there at once after a pause', async (t) => {
+  const advance = mockClock(t);
+  const lookup = await startLookup(30);
+  lookup.report(20, 'first');
+  advance(5_000);
+  lookup.report(50, 'later');
+  await settle();
+  assert.equal(lookup.attempts.length, 40);
+  advance(30_000);
+  await settle();
+});
+
+test('peers still waiting when the lookup ends are never tried, and no timer is left', async () => {
+  const { buffer } = buildMetadataOnlyFixture({ name: 'early.iso' });
+  const timers = () => process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
+  const before = timers();
+  const lookup = await startLookup(30);
+  lookup.report(100);
+  await settle();
+  lookup.attempts[0].win(buffer);
+  await lookup.result;
+  const tried = lookup.attempts.length;
+  assert.equal(timers(), before);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(lookup.attempts.length, tried);
+});
+
+test('a retry waits in the same line, and its delay counts from the failure', async (t) => {
+  const advance = mockClock(t);
+  const lookup = await startLookup(60);
+  const tries = () => lookup.attempts.filter((attempt) => attempt.host === 'flaky-0').length;
+  lookup.report(1, 'flaky');
+  await settle();
+  advance(2_000);
+  lookup.attempts[0].fail();
+  await settle();
+  advance(4_999);
+  await settle();
+  lookup.report(40, 'new'); // 20 go at once, 20 are ahead of the retry
+  await settle();
+  assert.equal(tries(), 1);
+  advance(1); // the retry is due, and joins the back of the line
+  await settle();
+  assert.equal(tries(), 1);
+  advance(499);
+  await settle();
+  assert.equal(lookup.attempts.length, 41);
+  assert.equal(tries(), 1, 'the 20 ahead of it took every place');
+  advance(500);
+  await settle();
+  assert.equal(tries(), 2);
+  advance(60_000);
+  await settle();
+});
+
+test('waiting for a slot is not a failure, and an ended lookup leaves no request behind', async (t) => {
+  const advance = mockClock(t);
+  configure({ maxConnections: 1 });
+  t.after(() => configure({ maxConnections: 1_000 }));
+  const lookup = await startLookup(30);
+  lookup.report(3);
+  await settle();
+  assert.equal(lookup.attempts.length, 1);
+  advance(10_000);
+  await settle();
+  lookup.attempts[0].fail();
+  await settle();
+  assert.deepEqual(
+    lookup.attempts.map((attempt) => attempt.host),
+    ['peer-0', 'peer-1'],
+    'peer-1 got the freed slot at once, with no retry delay',
+  );
+  advance(30_000);
+  await settle();
+  assert.equal(lookup.outcome.state, 'rejected');
+  assert.equal(lookup.attempts.length, 2);
+
+  const next = await startLookup(30);
+  next.report(1, 'next');
+  await settle();
+  assert.equal(next.attempts.length, 1, 'the only slot is free again');
+  advance(30_000);
+  await settle();
+});
+
+test('a slot freed by a lookup that ends does not go to its own waiting peers', async (t) => {
+  const advance = mockClock(t);
+  configure({ maxConnections: 1 });
+  t.after(() => configure({ maxConnections: 1_000 }));
+  const lookup = await startLookup(30);
+  lookup.report(1);
+  await settle();
+  // These start to wait after the first peer is being tried, so the abort reaches that one first.
+  lookup.report(2, 'late');
+  await settle();
+  advance(30_000);
+  await settle();
+  assert.equal(lookup.outcome.state, 'rejected');
+  assert.deepEqual(
+    lookup.attempts.map((attempt) => attempt.host),
+    ['peer-0'],
+  );
+});
+
+test('peers that waited for a full limit do not all start at once when it frees up', async (t) => {
+  const advance = mockClock(t);
+  t.after(() => configure({ maxConnections: 1_000 }));
+  configure({ maxConnections: 200 });
+  // Other lookups hold the whole limit, none of them with 10 slots of its own to begin with.
+  const others = [];
+  for (let lookupNumber = 0; lookupNumber < 20; lookupNumber++) {
+    const share = createConnectionShare();
+    for (let i = 0; i < 10; i++) others.push(share.take(`other-${lookupNumber}-${i}`, new AbortController().signal));
+  }
+  const held = await Promise.all(others);
+
+  const lookup = await startLookup(60);
+  lookup.report(1_000);
+  for (let i = 0; i < 20; i++) {
+    advance(500);
+    await settle();
+  }
+  assert.equal(lookup.attempts.length, 0);
+
+  for (const slot of held) slot.release();
+  await settle();
+  assert.equal(lookup.attempts.length, 20);
+  advance(499);
+  await settle();
+  assert.equal(lookup.attempts.length, 20);
+  advance(1);
+  await settle();
+  assert.equal(lookup.attempts.length, 40);
+  advance(60_000);
+  await settle();
 });

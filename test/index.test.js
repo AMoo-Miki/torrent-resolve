@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolve } from '../src/index.js';
+import { resolve, configure } from '../src/index.js';
 import { TorrentResolveError } from '../src/errors.js';
 import { buildTorrentFixture } from './helpers/fixtures.js';
 
@@ -53,4 +53,9 @@ test('dispatches a bare 40-hex infohash to resolveInfoHash, without touching the
   // before any DHT/tracker call — enough to prove resolve() reached resolveInfoHash.
   await assert.rejects(() => resolve(VALID_HASH), TorrentResolveError);
   await assert.rejects(() => resolve(VALID_HASH.toUpperCase()), TorrentResolveError);
+});
+
+test('configure is exported, and rejects what it does not know', () => {
+  assert.throws(() => configure({ maxConnection: 5 }), TorrentResolveError);
+  configure({});
 });

@@ -6,10 +6,16 @@ import { generatePeerId } from './client-identity.js';
 import { getSharedDht } from './shared-dht.js';
 import { PeerDiscovery } from './peer-discovery.js';
 import { fetchMetadataFromPeer } from './metadata-exchange.js';
+import { createConnectionShare } from './connections.js';
 import { normalizeFiles } from './file-list.js';
 
 const DEFAULT_TIMEOUT_SECONDS = 600; // 10 minutes
 const PEER_TIMEOUT_MS = 8_000;
+// A failed peer is retried after 5s, 10s, 20s, 40s, then once a minute. The ceiling matters
+// because peer addresses are untrusted: a tracker or DHT node can name any host at all, so the
+// retries must never add up to a flood aimed at someone who is not a peer.
+const PEER_RETRY_BASE_MS = 5_000;
+const PEER_RETRY_MAX_MS = 60_000;
 
 /**
  * Real collaborators used in production. Tests pass a fake `deps` object into
@@ -147,20 +153,41 @@ export async function resolveByInfoHash({ infoHash, magnetAnnounce, untrustedNam
     winResolve = resolve;
   });
 
-  discovery.on('peer', (peer) => {
-    if (controller.signal.aborted) return;
-    deps
-      .fetchMetadataFromPeer(peer, infoHash, peerId, {
+  /** @type {Set<NodeJS.Timeout>} */
+  const retryTimers = new Set();
+
+  const share = createConnectionShare();
+
+  /**
+   * @param {{host: string, port: number}} peer
+   * @param {number} retryDelayMs - how long to wait before trying this peer again if it fails
+   */
+  const tryPeer = async (peer, retryDelayMs) => {
+    try {
+      const slot = await share.take(peer.host, controller.signal);
+      // The slot is the fetch's to release: a connection it has to leave behind still holds it.
+      const buf = await deps.fetchMetadataFromPeer(peer, infoHash, peerId, {
         signal: controller.signal,
         timeoutMs: PEER_TIMEOUT_MS,
-      })
-      .then((buf) => winResolve(buf))
-      .catch(() => {
-        // Individual peer/connection failures are never fatal to the overall attempt — only
-        // exhausting the timeout budget below is. This is what "really try for t seconds even
-        // if there were failures" means in practice.
+        slot,
       });
-  });
+      winResolve(buf);
+    } catch {
+      // Individual peer/connection failures are never fatal to the overall attempt — only
+      // exhausting the timeout budget below is. They are often temporary too: a peer that is
+      // out of slots, or that refuses a second connection from the same address while another
+      // resolve is talking to it, can accept one seconds later. Discovery reports each peer
+      // only once, so without a retry here a small swarm that is briefly busy would leave the
+      // rest of the budget idle.
+      if (controller.signal.aborted) return;
+      const timer = setTimeout(() => {
+        retryTimers.delete(timer);
+        tryPeer(peer, Math.min(retryDelayMs * 2, PEER_RETRY_MAX_MS));
+      }, retryDelayMs);
+      retryTimers.add(timer);
+    }
+  };
+  discovery.on('peer', (peer) => tryPeer(peer, PEER_RETRY_BASE_MS));
   // Tracker warnings (bad/unreachable tracker) are informational only — never abort the attempt.
   discovery.on('warning', () => {});
 
@@ -184,7 +211,11 @@ export async function resolveByInfoHash({ infoHash, magnetAnnounce, untrustedNam
     resultBuf = await Promise.race([winner, timeoutPromise]);
   } finally {
     clearTimeout(timeoutId);
+    // Before the abort: the slots it frees must not go to this lookup's own waiting peers.
+    share.end();
     controller.abort();
+    for (const timer of retryTimers) clearTimeout(timer);
+    retryTimers.clear();
     discovery.destroy();
   }
 

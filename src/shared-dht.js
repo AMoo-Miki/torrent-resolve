@@ -136,6 +136,10 @@ async function persistDhtCache(dht, dhtCacheFile) {
  * Destroys the shared DHT singleton, closing its UDP socket. Optional — a caller that never
  * calls this simply keeps the warm cache (and the open socket) for the life of the process.
  *
+ * Peer connections that were still being made on Windows are left alone. Closing them can block
+ * the whole program for a long time. They end by themselves, usually within half a minute, but
+ * after heavy use a script can need up to two minutes to end.
+ *
  * If the singleton was created with `opts.dhtCacheFile`, this writes the current routing table
  * back to that same path first (best-effort — a failure to persist never prevents shutdown from
  * completing, same as a corrupt cache file never prevents startup). Calling this concurrently or

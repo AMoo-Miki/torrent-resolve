@@ -19,7 +19,7 @@ Node 22 or newer. It uses global `fetch`, `AbortSignal.timeout` and `AbortContro
 ## Usage
 
 ```js
-import { resolve, resolveTorrentFile, resolveMagnet, resolveInfoHash, shutdownSharedDht } from 'torrent-resolve'
+import { resolve, resolveTorrentFile, resolveMagnet, resolveInfoHash, shutdownSharedDht, configure } from 'torrent-resolve'
 
 // An HTTPS .torrent URL. The only input that can give you `created`.
 const a = await resolveTorrentFile('https://example.com/some.torrent')
@@ -37,6 +37,9 @@ const c = await resolveInfoHash('08ada5a7a6183aae1e09d831df6748d566095a10', {
 
 // Takes any of the three and routes it.
 const d = await resolve(input, opts)
+
+// Optional. The most peer connections open at once, over the whole program. 1,000 by default.
+configure({ maxConnections: 1000 })
 
 // Optional. Closes the shared DHT socket so a one-shot script can exit.
 await shutdownSharedDht()
@@ -153,8 +156,19 @@ rather than half-handled.
 routing table instead of bootstrapping again. Call `shutdownSharedDht()` to close it.
 
 **Outbound TCP connections go to whatever peers DHT and trackers return**, to run the BEP 9
-exchange. Every socket and wire is destroyed as soon as one peer wins, the budget runs out, or an
-error occurs.
+exchange. Every wire and socket is destroyed as soon as one peer wins, the budget runs out, or an
+error occurs, with one exception. On Windows, closing a connection that is still being made can
+freeze the program, so those are left to finish or fail. They keep the process alive meanwhile
+(`unref()` doesn't prevent it on Windows), and `shutdownSharedDht()` doesn't close them. A script
+usually ends about half a minute after its last lookup, but after heavy use it took up to two
+minutes. `process.exit()` isn't reliably faster, because Windows closes them all first.
+
+**At most 1,000 peer connections are open at once**, over the whole program.
+`configure({ maxConnections })` changes that. One lookup holds at most 150, or three quarters of
+the limit if that is less, and the last quarter is kept for lookups holding fewer than 10. One host
+gets at most 4, and a lookup starts at most 20 new ones every half second. Connections left
+half-made count towards the limit, so on Windows a new lookup may have to wait for a place after a
+great many lookups in a short time, or after only two with a limit of 40 or less.
 
 **Each UDP tracker announce opens its own socket and closes it before returning.** No session
 state, no connection-id caching. One attempt gives up after about 5 seconds instead of BEP 15's

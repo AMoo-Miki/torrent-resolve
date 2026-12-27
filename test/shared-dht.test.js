@@ -5,6 +5,8 @@ import { mkdtemp, mkdir, readFile, readdir, writeFile, rm } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { getSharedDht, shutdownSharedDht } from '../src/shared-dht.js';
+import { configure, createConnectionShare, leaveHalfMade } from '../src/connections.js';
+import { FakeSocket, settle, watch } from './helpers/fake-socket.js';
 
 // getSharedDht/shutdownSharedDht share module-level singleton state, so every test must leave
 // it clean for the next one — hence the unconditional afterEach below, on top of each test's
@@ -165,3 +167,36 @@ test('a second getSharedDht call is ignored once the singleton exists, even with
   const dht2 = await getSharedDht({ dhtCacheFile: tmpdir() });
   assert.equal(dht1, dht2);
 });
+
+for (const [when, openDht] of [
+  ['with no DHT open', false],
+  ['with a DHT open', true],
+]) {
+  test(`shutdownSharedDht leaves half-made connections alone, ${when}`, async (t) => {
+    t.after(() => configure({ maxConnections: 1_000 }));
+    configure({ maxConnections: 1 });
+    if (openDht) await getSharedDht();
+    const share = createConnectionShare();
+    const signal = new AbortController().signal;
+    const socket = new FakeSocket();
+    /** @type {ReturnType<typeof watch>|undefined} */
+    let next;
+    // Gives the one slot back even when an assertion fails, so that the next test can have it.
+    t.after(async () => {
+      share.end();
+      socket.emit('close');
+      await settle();
+      next?.value?.release?.();
+    });
+    leaveHalfMade(socket, await share.take('192.0.2.1', signal));
+    next = watch(share.take('192.0.2.2', signal));
+
+    await shutdownSharedDht();
+    assert.equal(socket.destroyCount, 0);
+    assert.equal(next.state, 'waiting', 'its slot is still taken');
+
+    socket.emit('close');
+    await settle();
+    assert.equal(next.state, 'resolved');
+  });
+}
