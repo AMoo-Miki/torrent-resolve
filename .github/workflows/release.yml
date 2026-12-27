@@ -71,7 +71,7 @@ jobs:
       released: ${{ steps.release.outputs.release_created }}
       tag: ${{ steps.release.outputs.tag_name }}
     steps:
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: release
         with:
           config-file: release-please-config.json
@@ -111,7 +111,7 @@ jobs:
       # declares packageManager or devEngines — but adding either later would silently switch
       # caching on in the release path, and this makes that a deliberate choice rather than a
       # side effect.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
@@ -123,7 +123,9 @@ jobs:
 
       - run: npm run build
 
-      - run: npm test
+      # Unit tests only. The integ suite needs live trackers and seeders, and by this point the tag and
+      # GitHub Release already exist, so a stranger's outage would leave a release with no package.
+      - run: npm run test:unit
 
       # This earns its place on the workflow_dispatch path, where a human types the tag and can
       # mistype it. On the push path it is close to ceremony: release-please writes the tag and

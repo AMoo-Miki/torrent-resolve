@@ -1,7 +1,8 @@
 # Gates on every push and pull request. Deliberately does NOT run the integ suite: it hits real
 # public trackers and a real DHT (always live, no mocked mode), so it would make CI depend on
-# third-party swarm health and would hammer strangers' trackers on every push. `npm test` here is
-# the unit suite (test:unit) only. Run integ locally with `npm run test:integ` before a release.
+# third-party swarm health and would hammer strangers' trackers on every push. That is why this calls
+# `test:unit` rather than `npm test`, which runs both. Run integ locally with `npm run test:integ`
+# before a release.
 name: CI
 
 on:
@@ -26,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
@@ -37,4 +38,4 @@ jobs:
 
       - run: npm run build
 
-      - run: npm test
+      - run: npm run test:unit
