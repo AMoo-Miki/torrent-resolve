@@ -181,13 +181,10 @@ test('after destroy() no waiting UDP tracker has its name looked up', async (t) 
   });
   const all = Array.from({ length: 70 }, (_unused, i) => `udp://t${i}.invalid:1`);
   const client = startClient(t, { announce: all, magnetTrackers: all });
-  await until(() => lookup.mock.callCount() === PLACES);
+  // One of a magnet's names is looked up at a time. The others wait, some of them for a place too.
+  await until(() => lookup.mock.callCount() === 1);
   client.destroy();
-  // Each name fails for IPv4 and is then looked up for IPv6, which ends its announce.
-  for (let round = 0; round < 2; round += 1) {
-    for (const end of fail.splice(0)) end();
-    await quiet();
-  }
-  const names = new Set(lookup.mock.calls.map((call) => call.arguments[0]));
-  assert.equal(names.size, PLACES);
+  for (const end of fail.splice(0)) end();
+  await quiet();
+  assert.equal(lookup.mock.callCount(), 1);
 });

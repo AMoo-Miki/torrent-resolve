@@ -143,6 +143,7 @@ test("a magnet's tracker whose host is too long to exist is skipped without bein
     `http://${longest}:65535/announce`,
     `udp://${longest}:1`,
     `http://user:${'p'.repeat(500)}@a.example/${'x'.repeat(5_000)}`,
+    `http://a@${'p'.repeat(500)}@a.example/`,
     `http://b.example?${'x'.repeat(5_000)}`,
     `http://c.example#${'x'.repeat(5_000)}`,
   ];
@@ -199,6 +200,7 @@ test("magnetOnlyTrackers gives those the caller did not pass in, compared as the
 
 test('a magnet with costly or very many trackers is parsed and listed without a long freeze', async () => {
   const source = `
+    import { cpuTime } from ${JSON.stringify(new URL('./helpers/cpu-time.js', import.meta.url).href)};
     import { parseMagnet } from ${JSON.stringify(new URL('../src/parse-magnet.js', import.meta.url).href)};
     import { buildTrackerList } from ${JSON.stringify(new URL('../src/trackers.js', import.meta.url).href)};
     const cases = [
@@ -211,9 +213,9 @@ test('a magnet with costly or very many trackers is parsed and listed without a 
     for (const [tracker, count] of cases) {
       const params = Array.from({ length: count }, (_unused, i) => 'tr=' + tracker.replace('N', i));
       const magnet = 'magnet:?xt=urn:btih:${'a'.repeat(40)}&' + params.join('&');
-      const started = performance.now();
+      const started = cpuTime();
       const { length } = buildTrackerList({ magnetAnnounce: parseMagnet(magnet).announce });
-      console.log(JSON.stringify({ length, ms: performance.now() - started }));
+      console.log(JSON.stringify({ length, cpuMs: cpuTime() - started }));
     }
   `;
   const { results, failure } = await runSource(source);
@@ -222,6 +224,6 @@ test('a magnet with costly or very many trackers is parsed and listed without a 
     results.map((result) => result.length),
     [100, 0, 0, 0, 0],
   );
-  // Each takes under half a second on an idle machine. The rest is room for a busy one.
-  for (const { ms } of results) assert.ok(ms < 5_000, `took ${ms} ms`);
+  // Each takes about half a second on an idle machine.
+  for (const { cpuMs } of results) assert.ok(cpuMs < 3_000, `took ${cpuMs} ms`);
 });

@@ -1,15 +1,17 @@
 import dgram from 'node:dgram';
-import dns from 'node:dns/promises';
 import { randomBytes } from 'node:crypto';
 import { TorrentResolveError } from '../errors.js';
 import { decodeCompactPeers4, decodeCompactPeers6 } from './compact-peers.js';
+import { trackerText } from './tracker-text.js';
+import { lookUpTrackerHost } from './names.js';
 
 // BEP 15 specifies retransmitting at 15 * 2^n seconds across up to 8 attempts (15s, 30s, 60s,
 // ..., almost 4 minutes total), tuned for 2008-era networks. That is far too slow for a library
-// that answers a single interactive resolve() call: TrackerClient already re-announces every
-// 15s, and resolveMagnet owns the overall timeout budget one level above that — so a single UDP
-// tracker that's slow or silent should fail fast and let those outer mechanisms pick it up, not
-// spend up to 45s (the previous schedule's worst case) blocking one announce attempt on its own.
+// that answers a single interactive resolve() call: TrackerClient asks a failed tracker again
+// after 15s, then less and less often, and resolveMagnet owns the overall timeout budget one level
+// above that — so a single UDP tracker that's slow or silent should fail fast and let those outer
+// mechanisms pick it up, not spend up to 45s (the previous schedule's worst case) blocking one
+// announce attempt on its own.
 // One attempt, ~5s, then give up. Overridable via opts.retransmitScheduleMs for tests. Do not
 // "fix" this back toward the BEP's timings — the slowness they're tuned for is exactly what this
 // library can't afford to wait through.
@@ -35,6 +37,9 @@ class TrackerErrorResponse extends Error {}
  * @property {number} port
  * @property {number[]} [retransmitScheduleMs]
  * @property {AbortSignal} [signal]
+ * @property {object} [owner] - stands for one torrent lookup, for its share of the name lookups
+ * @property {boolean} [first] - to have the name looked up ahead of those that are not
+ * @property {import('./names.js').TrackerNames} [names] - test-only: looks the name up
  */
 
 /**
@@ -59,7 +64,7 @@ export async function announceUdp(announceUrl, opts) {
   const { hostname, port: trackerPort } = parseUdpAnnounceUrl(announceUrl);
   const scheduleMs = opts.retransmitScheduleMs ?? DEFAULT_RETRANSMIT_SCHEDULE_MS;
 
-  const { address, family } = await resolveTrackerHost(stripBrackets(hostname));
+  const { address, family } = await lookUpTrackerHost(hostname, opts);
   const peerEntrySize = family === 6 ? 18 : 6;
   const socket = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
 
@@ -79,25 +84,6 @@ export async function announceUdp(announceUrl, opts) {
 }
 
 /**
- * Resolves a tracker hostname preferring an IPv4 address, falling back to IPv6 only when no
- * IPv4 address exists. BEP 15's UDP announce response has no field saying whether its compact
- * peer list is 6-byte (IPv4) or 18-byte (IPv6) entries — that has to be inferred from which
- * family we reached the tracker on, and IPv4 is what the overwhelming majority of real UDP
- * trackers actually mean by that. Preferring it (rather than whatever dns.lookup's default
- * ordering happens to return) keeps a dual-stack tracker on the well-understood path; an
- * IPv6-only tracker (no A record at all) still works via the fallback.
- * @param {string} hostname
- * @returns {Promise<{address: string, family: number}>}
- */
-async function resolveTrackerHost(hostname) {
-  try {
-    return await dns.lookup(hostname, { family: 4 });
-  } catch {
-    return await dns.lookup(hostname, { family: 6 });
-  }
-}
-
-/**
  * @param {string} announceUrl
  * @returns {{ hostname: string, port: number }}
  */
@@ -106,24 +92,31 @@ function parseUdpAnnounceUrl(announceUrl) {
   try {
     parsed = new URL(announceUrl);
   } catch (cause) {
-    throw new TorrentResolveError(`Invalid UDP tracker URL: ${JSON.stringify(announceUrl)}`, { cause });
+    throw unusableUrl(`Invalid UDP tracker URL: ${JSON.stringify(announceUrl)}`, { cause });
   }
   if (parsed.protocol !== 'udp:') {
-    throw new TorrentResolveError(`Expected a udp: tracker URL, got ${JSON.stringify(announceUrl)}`);
+    throw unusableUrl(`Expected a udp: tracker URL, got ${JSON.stringify(announceUrl)}`);
+  }
+  if (parsed.hostname === '') {
+    throw unusableUrl(`No host in UDP tracker URL: ${JSON.stringify(announceUrl)}`);
   }
   // `udp:` isn't a WHATWG "special" scheme, so URL never fills in a default port — parsed.port
   // is '' when the URL didn't specify one. 80 matches what this URL would've meant to the
   // client this replaces, rather than silently dropping an otherwise-valid tracker.
   const port = parsed.port === '' ? 80 : Number(parsed.port);
   if (!Number.isInteger(port) || port <= 0 || port > 0xffff) {
-    throw new TorrentResolveError(`Invalid port in UDP tracker URL: ${JSON.stringify(announceUrl)}`);
+    throw unusableUrl(`Invalid port in UDP tracker URL: ${JSON.stringify(announceUrl)}`);
   }
   return { hostname: parsed.hostname, port };
 }
 
-/** @param {string} hostname */
-function stripBrackets(hostname) {
-  return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+/**
+ * An error for a URL that no later attempt can do anything with.
+ * @param {string} message
+ * @param {ErrorOptions} [options]
+ */
+function unusableUrl(message, options) {
+  return Object.assign(new TorrentResolveError(message, options), { retryAfterMs: Number.POSITIVE_INFINITY });
 }
 
 /**
@@ -281,7 +274,7 @@ function parseConnectResponse(msg, transactionId) {
 
   const action = msg.readUInt32BE(0);
   if (action === ACTION_ERROR) {
-    throw new TrackerErrorResponse(msg.length > 8 ? msg.subarray(8).toString('utf8') : 'tracker error');
+    throw new TrackerErrorResponse(msg.length > 8 ? trackerText(msg.subarray(8)) : 'tracker error');
   }
   if (action !== ACTION_CONNECT) {
     throw new Error(`unexpected action ${action} in connect response`);
@@ -348,7 +341,7 @@ function parseAnnounceResponse(msg, transactionId, peerEntrySize) {
 
   const action = msg.readUInt32BE(0);
   if (action === ACTION_ERROR) {
-    throw new TrackerErrorResponse(msg.length > 8 ? msg.subarray(8).toString('utf8') : 'tracker error');
+    throw new TrackerErrorResponse(msg.length > 8 ? trackerText(msg.subarray(8)) : 'tracker error');
   }
   if (action !== ACTION_ANNOUNCE) {
     throw new Error(`unexpected action ${action} in announce response`);

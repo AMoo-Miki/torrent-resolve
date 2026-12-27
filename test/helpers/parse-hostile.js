@@ -3,6 +3,7 @@
  * Run as its own process, with a memory limit and a timeout.
  */
 import { parseTorrentBuffer } from '../../src/parse-torrent-buffer.js';
+import { cpuTime } from './cpu-time.js';
 import { encode, raw } from './torrent-bytes.js';
 
 const LIMIT = 16 * 1024 * 1024;
@@ -44,11 +45,11 @@ const cases = {
 
 const input = cases[process.argv[2]]();
 let outcome;
-const started = performance.now();
+const started = cpuTime();
 try {
   const result = parseTorrentBuffer(input);
-  const ms = performance.now() - started;
-  outcome = { files: result.files.length, pathLength: result.files[0].path.length, ms };
+  const cpuMs = cpuTime() - started;
+  outcome = { files: result.files.length, pathLength: result.files[0].path.length, cpuMs };
 } catch (error) {
   const { name, message } = /** @type {Error} */ (error);
   outcome = { error: name, message };

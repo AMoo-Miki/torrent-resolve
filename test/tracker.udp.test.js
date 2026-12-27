@@ -124,9 +124,9 @@ test('every call opens and closes its own socket — no connection id survives a
     onAnnounce: (req, respond) => respond(buildAnnounceResponse(req.transactionId, {})),
   });
   try {
-    await announceUdp(stub.url, baseOpts());
-    await announceUdp(stub.url, baseOpts());
-    await announceUdp(stub.url, baseOpts());
+    // Waits long before it asks again, so that a slow answer does not add a handshake to the count.
+    const opts = baseOpts({ retransmitScheduleMs: [10_000] });
+    for (let i = 0; i < 3; i += 1) await announceUdp(stub.url, opts);
     assert.equal(connectAttempts, 3, 'each call must do its own fresh handshake');
   } finally {
     await stub.close();

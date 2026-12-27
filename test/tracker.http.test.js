@@ -144,6 +144,24 @@ test('an unparseable body is rejected cleanly', async () => {
   }
 });
 
+test('blanks around the URL and a fragment behind it do not change what is asked for', async () => {
+  const asked = [];
+  const stub = await startHttpTrackerStub((req, res) => {
+    asked.push(req.url);
+    sendBencoded(res, { interval: 900 });
+  });
+  try {
+    for (const url of [stub.url, `${stub.url} `, ` ${stub.url}\u3000`, `${stub.url}#a\nb?c`, `${stub.url}?key=1#a`]) {
+      await announceHttp(url, baseOpts());
+    }
+    const [plain, ...others] = asked;
+    assert.match(plain, /^[^?]+\?info_hash=/);
+    assert.deepEqual(others, [plain, plain, plain, plain.replace('?', '?key=1&')]);
+  } finally {
+    await stub.close();
+  }
+});
+
 test('the outgoing query string percent-encodes a high-byte info_hash correctly', async () => {
   /** @type {(url: string) => void} */
   let resolveUrl;

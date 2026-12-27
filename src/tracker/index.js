@@ -13,10 +13,17 @@ import { Places } from './places.js';
 // self-scheduling loop, timed from its own most recent response.
 const MIN_REANNOUNCE_INTERVAL_MS = 60_000; // floor — never hammer a tracker that asked for less
 const MAX_REANNOUNCE_INTERVAL_MS = 30 * 60_000; // ceiling
-// Used when a tracker's response carried no interval at all, including when the announce itself
-// failed (nothing to read one from either way). Matches upstream bittorrent-tracker's
+// Used when a tracker's response carried no interval at all. Matches upstream bittorrent-tracker's
 // DEFAULT_ANNOUNCE_INTERVAL.
 const DEFAULT_REANNOUNCE_INTERVAL_MS = 30 * 60_000;
+// Most lookups end within minutes, so a tracker that fails once is asked again soon, and one that
+// goes on failing less and less often.
+const FIRST_RETRY_MS = 15_000;
+const MAX_BACKOFF_MS = 30 * 60_000;
+// The most a tracker can ask to be left alone for, short of asking never to be asked again.
+const MAX_ASKED_WAIT_MS = 24 * 60 * 60_000;
+// Up to this share of a wait is added at random, so that many lookups do not ask at the same moment.
+const RETRY_JITTER = 0.1;
 // Each announce holds a socket, and a stranger chose how many trackers a magnet names and which.
 // Those share this many places, so that they cannot hold up everything else.
 const MAX_MAGNET_ANNOUNCES = 50;
@@ -38,6 +45,10 @@ const MAX_MAGNET_ANNOUNCES = 50;
  * DEFAULT_REANNOUNCE_INTERVAL_MS when absent) — never a single shared cadence, so a slow or dead
  * tracker only ever delays itself, and a tracker that asked for a long interval isn't hammered
  * at some shorter one anyway. Peers are deduped across trackers.
+ *
+ * A tracker that fails is asked again after a wait that doubles with each failure in a row, or
+ * after the longer time it asked for itself. One that says never, or whose URL cannot be announced
+ * to, is not asked again.
  *
  * The exception is the trackers named in `magnetTrackers`: at most `MAX_MAGNET_ANNOUNCES` of them
  * are being announced to at once, and an announce that is due waits its turn.
@@ -93,13 +104,16 @@ export class TrackerClient extends EventEmitter {
     this._timers = new Map();
     /** @type {Set<string>} */
     this._seenPeers = new Set();
+    /** @type {Map<string, number>} how often in a row each tracker has failed */
+    this._failures = new Map();
   }
 
   start() {
     if (this._destroyed) return;
-    for (const url of this._announceUrls) {
-      this._scheduleAnnounce(url, 0);
-    }
+    // The caller's own trackers go first, so that their names are looked up before the magnet's.
+    const magnets = this._announceUrls.filter((url) => this._magnetTrackers.has(url));
+    const callers = this._announceUrls.filter((url) => !this._magnetTrackers.has(url));
+    for (const url of [...callers, ...magnets]) this._scheduleAnnounce(url, 0);
   }
 
   /**
@@ -122,12 +136,27 @@ export class TrackerClient extends EventEmitter {
    */
   _announceAndReschedule(url) {
     return this._announceOne(url).then(
-      (nextDelayMs) => this._scheduleAnnounce(url, nextDelayMs),
+      (nextDelayMs) => {
+        this._failures.delete(url);
+        this._scheduleAnnounce(url, nextDelayMs);
+      },
       (err) => {
         if (!this._destroyed) this.emit('warning', err instanceof Error ? err : new Error(String(err)));
-        this._scheduleAnnounce(url, this._reannounceIntervalMsOverride ?? DEFAULT_REANNOUNCE_INTERVAL_MS);
+        this._scheduleRetry(url, err);
       },
     );
+  }
+
+  /**
+   * @param {string} url
+   * @param {{retryAfterMs?: number}|null|undefined} err what the announce failed with
+   */
+  _scheduleRetry(url, err) {
+    const askedMs = err?.retryAfterMs ?? 0;
+    if (askedMs === Number.POSITIVE_INFINITY) return;
+    const failures = (this._failures.get(url) ?? 0) + 1;
+    this._failures.set(url, failures);
+    this._scheduleAnnounce(url, this._reannounceIntervalMsOverride ?? retryDelayMs(failures, askedMs));
   }
 
   /**
@@ -142,7 +171,8 @@ export class TrackerClient extends EventEmitter {
     try {
       protocol = new URL(url).protocol;
     } catch (cause) {
-      throw new Error(`invalid tracker URL ${JSON.stringify(url)}`, { cause });
+      const error = new Error(`invalid tracker URL ${JSON.stringify(url)}`, { cause });
+      throw Object.assign(error, { retryAfterMs: Number.POSITIVE_INFINITY });
     }
 
     const opts = {
@@ -151,6 +181,8 @@ export class TrackerClient extends EventEmitter {
       port: this._port,
       userAgent: this._userAgent,
       signal: this._controller.signal,
+      owner: this,
+      first: !this._magnetTrackers.has(url),
       onWarning: (/** @type {Error} */ warning) => {
         if (!this._destroyed) this.emit('warning', warning);
       },
@@ -162,7 +194,8 @@ export class TrackerClient extends EventEmitter {
     } else if (protocol === 'http:' || protocol === 'https:') {
       result = await announceHttp(url, opts);
     } else {
-      throw new Error(`unsupported tracker protocol for ${JSON.stringify(url)}`);
+      const error = new Error(`unsupported tracker protocol for ${JSON.stringify(url)}`);
+      throw Object.assign(error, { retryAfterMs: Number.POSITIVE_INFINITY });
     }
 
     if (!this._destroyed) {
@@ -199,6 +232,17 @@ export class TrackerClient extends EventEmitter {
     this._controller.abort();
     this.removeAllListeners();
   }
+}
+
+/**
+ * @param {number} failures - how many announces in a row have failed, this one included
+ * @param {number} askedMs - how long the tracker asked to be left alone, or 0
+ * @returns {number} the wait before asking again, in ms
+ */
+function retryDelayMs(failures, askedMs) {
+  const backoffMs = Math.min(FIRST_RETRY_MS * 2 ** (failures - 1), MAX_BACKOFF_MS);
+  const waitMs = Math.min(Math.max(backoffMs, askedMs), MAX_ASKED_WAIT_MS);
+  return waitMs * (1 + Math.random() * RETRY_JITTER);
 }
 
 /**
