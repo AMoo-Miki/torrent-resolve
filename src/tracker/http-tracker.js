@@ -1,11 +1,12 @@
 import net from 'node:net';
 import { findKeys, isList, items, readBytes, readInteger, scan } from '../bencode.js';
-import { ipv6Groups } from '../connections.js';
+import { writtenAddress } from '../connections.js';
 import { TorrentResolveError } from '../errors.js';
 import { isRedirect, redirectTarget } from '../redirects.js';
 import { percentEncodeBytes } from './url-encode.js';
 import { decodeCompactPeers4, decodeCompactPeers6, startOfRun } from './compact-peers.js';
 import { maxPeersPerReply, peersToAskFor } from '../peer-limits.js';
+import { resolvesPeerNames } from '../peer-name-setting.js';
 import { trackerText } from './tracker-text.js';
 import { lookUpTrackerHost, SlowLookupError } from './names.js';
 import { allowedAddresses } from './allowed-addresses.js';
@@ -23,8 +24,12 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 // value to report.
 const LEFT_UNKNOWN_DECIMAL = '18446744073709551615';
 
-// The longest way to write an IP address: IPv6 ending in a dotted IPv4 address.
-const MAX_ADDRESS_BYTES = 45;
+// The longest a host name can be, without the dot that may end it.
+const MAX_NAME_BYTES = 253;
+// Labels of letters, digits, "-" and "_", with dots between them.
+const HOST_NAME = /^[a-z0-9_-]{1,63}(?:\.[a-z0-9_-]{1,63})*$/i;
+
+/** @typedef {{host: string, port: number} | {name: string, port: number}} ListedPeer */
 
 /**
  * @typedef {Object} HttpAnnounceOpts
@@ -48,7 +53,7 @@ const MAX_ADDRESS_BYTES = 45;
  * but the returned peers are still valid.
  * @param {string} announceUrl
  * @param {HttpAnnounceOpts} opts
- * @returns {Promise<{ peers: Array<{host: string, port: number}>, interval: number|null, local: boolean }>}
+ * @returns {Promise<{ peers: ListedPeer[], interval: number|null, local: boolean }>}
  *   `local` says that every redirect stayed on the URL's host, and that the built-in rules refuse all
  *   the addresses that the last request was given
  */
@@ -263,6 +268,7 @@ function readStringAt(body, at) {
  * @param {Uint8Array} body
  * @param {number|undefined} at
  * @param {(compact: Uint8Array) => Array<{host: string, port: number}>} decodeCompact
+ * @returns {ListedPeer[]}
  */
 function readPeers(body, at, decodeCompact) {
   if (at === undefined) return [];
@@ -277,7 +283,7 @@ function readPeers(body, at, decodeCompact) {
  * @param {Uint8Array} body checked bencode
  * @param {number} at where the list starts
  * @param {import('./compact-peers.js').ChooseStart} [chooseStart]
- * @returns {Array<{host: string, port: number}>}
+ * @returns {ListedPeer[]}
  */
 export function readListedPeers(body, at, chooseStart) {
   const entries = Array.from(items(body, at));
@@ -292,11 +298,10 @@ export function readListedPeers(body, at, chooseStart) {
 }
 
 /**
- * A host name is refused: connections are counted per address, which a name would get around.
  * @param {Uint8Array} body
  * @param {number} at
- * @returns {{host: string, port: number}|null} null unless this is a dictionary with an IP address
- *   and a port that can be connected to
+ * @returns {ListedPeer|null} null unless this is a dictionary with a port that can be connected to and
+ *   an IP address, or, with `resolvePeerNames` on, a host name
  */
 function readListedPeer(body, at) {
   const found = findKeys(body, at, ['ip', 'port']);
@@ -304,23 +309,31 @@ function readListedPeer(body, at) {
 
   const address = readBytes(body, found.ip);
   const port = readInteger(body, found.port);
-  if (!address || address.length > MAX_ADDRESS_BYTES || port === null || port < 1 || port > 0xffff) return null;
+  // One more than a name's bytes, for the dot that may end it.
+  if (!address || address.length > MAX_NAME_BYTES + 1 || port === null || port < 1 || port > 0xffff) return null;
 
-  // One character for each byte, so that no other bytes can read as an address.
+  // One character for each byte, so that no other bytes can read as an address or a name.
   const host = Buffer.from(address).toString('latin1');
+  if (net.isIP(host) === 0) return resolvesPeerNames() ? readName(host, port) : null;
   // A zone names one of this machine's own interfaces, which no tracker can know.
-  const family = net.isIP(host);
-  if (family === 0 || host.includes('%')) return null;
-  // Written as in a compact list, so that one peer is not taken for two.
-  if (family === 4) return { host, port };
-  const groups = ipv6Groups(host).map((group) => group.toString(16));
-  return { host: groups.join(':'), port };
+  return host.includes('%') ? null : { host: writtenAddress(host), port };
+}
+
+/**
+ * @param {string} text
+ * @param {number} port
+ * @returns {{name: string, port: number}|null} null unless it is a host name
+ */
+function readName(text, port) {
+  const name = text.endsWith('.') ? text.slice(0, -1) : text;
+  if (name.length > MAX_NAME_BYTES || !HOST_NAME.test(name)) return null;
+  return { name: name.toLowerCase(), port };
 }
 
 /**
  * Each family is sure of half of what is taken from a reply, and may use what the other leaves.
- * @param {Array<{host: string, port: number}>} peers4
- * @param {Array<{host: string, port: number}>} peers6
+ * @param {ListedPeer[]} peers4
+ * @param {ListedPeer[]} peers6
  */
 function shareBetweenFamilies(peers4, peers6) {
   const most = maxPeersPerReply();

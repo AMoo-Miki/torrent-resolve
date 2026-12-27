@@ -10,6 +10,7 @@ import { createConnectionShare, hostKey } from './connections.js';
 import { countRuleChanges } from './address-rules.js';
 import { PeerQueue } from './peer-queue.js';
 import { countLimitChanges } from './peer-limits.js';
+import { countNameSettingChanges } from './peer-name-setting.js';
 
 const PEER_TIMEOUT_MS = 8_000;
 // A failed peer is retried after 5s, 10s, 20s, 40s, then once a minute. The ceiling matters
@@ -88,8 +89,9 @@ function sharingKey({ infoHash, trackers, magnetTrackers, userAgent = USER_AGENT
   // A tracker can be anything that `URL` takes, and is read as the text that it gives.
   // Peers that wait in a search were checked by the rules of when they were named, so a call made
   // after a change must not join one from before it. Nor after a change of the limits on peers: the
-  // queue of that search may hold too few, and its trackers were asked for another number.
-  const changes = [countRuleChanges(), countLimitChanges()];
+  // queue of that search may hold too few, and its trackers were asked for another number. Nor after
+  // names of peers were switched on or off.
+  const changes = [countRuleChanges(), countLimitChanges(), countNameSettingChanges()];
   return JSON.stringify([infoHash, userAgent, trackers.map(String), magnetTrackers, ...changes]);
 }
 

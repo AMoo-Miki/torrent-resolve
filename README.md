@@ -166,9 +166,9 @@ Like `resolveMagnet`, it skips a parameter whose value has an `=` that isn't wri
 
 Calls for the same torrent with equal trackers and `userAgent` share one search while it is young:
 for 60 seconds from its start, or 15 if nobody has named a peer yet. A call that joins doesn't ask
-the trackers again. Changing what `configure` sets for addresses or for peers per reply ends the
-joining of earlier searches. Each call gets its own copy of the result and keeps its own time limit,
-and cancelling one leaves the others running.
+the trackers again. Changing what `configure` sets for addresses, for peers per reply or for names
+of peers ends the joining of earlier searches. Each call gets its own copy of the result and keeps
+its own time limit, and cancelling one leaves the others running.
 
 ## Why magnets have no `created`
 
@@ -261,8 +261,9 @@ at a time, so slow names can delay other trackers, mostly those of the same look
 
 ### How many peers of a reply are used
 
-From one reply of a tracker or DHT node at most 200 peers are used, and only those given as an IP
-address. `configure({ maxPeersPerReply })` changes the number, to a whole number from 1 to 5,000.
+From one reply of a tracker or DHT node at most 200 peers are used. Peers that an HTTP tracker lists
+by host name are skipped unless [`resolvePeerNames`](#peers-listed-by-name) is on.
+`configure({ maxPeersPerReply })` changes the number, to a whole number from 1 to 5,000.
 Trackers are asked for 50 peers until you set it, and for as many as you set from then on. Once set
 it can't be unset: setting it to 200 has trackers asked for 200, not 50. A tracker may refuse a very
 high number. A DHT node's reply with more than about 2,000 entries is ignored whole.
@@ -319,6 +320,28 @@ holds for them.
 
 Some VPN and filter programs answer DNS with `198.18.x.x` or `0.0.0.0`. With one of those, every
 tracker that a magnet names by host name is refused.
+
+### Peers listed by name
+
+Some HTTP trackers, mostly private and local ones, list peers by host name. Those are skipped, unless
+you turn this on:
+
+```js
+configure({ resolvePeerNames: true })
+```
+
+It is off because **a tracker then chooses names that your computer looks up**: 5 a second on
+average, and up to 50 in a burst. Whoever runs a name's DNS server can see that. A call made after a change
+starts a search of its own.
+
+Names from strangers go straight to the DNS servers of the system's settings. Encrypted DNS that the
+system adds doesn't apply to them, nor do the hosts file and the name rules of a VPN. Names without a
+dot, and ones such as `.local`, `.lan` or `.internal`, are not asked at all. That doesn't keep anyone
+from asking about names inside a company's own domain: what protects your network is that the address
+found is checked like any other, and refused if it is private or local.
+
+Names from a tracker in `opts.trackers` that is itself at a local address are looked up like any other
+name on your computer, one at a time, and may lead to a local address.
 
 ## Proxies
 

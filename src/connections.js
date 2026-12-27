@@ -508,6 +508,18 @@ export function hostKey(host) {
 }
 
 /**
+ * Writes an address as the compact lists of trackers are read, so that one peer is not taken for two.
+ * @param {string} address - a valid IP address
+ * @returns {string} IPv4 as it is, and IPv6 in eight groups, with its zone after them if it has one
+ */
+export function writtenAddress(address) {
+  if (!net.isIPv6(address)) return address;
+  const zoneAt = address.indexOf('%');
+  const groups = ipv6Groups(address).map((group) => group.toString(16));
+  return groups.join(':') + (zoneAt < 0 ? '' : address.slice(zoneAt));
+}
+
+/**
  * @param {string} address - a valid IPv6 address
  * @returns {number[]} its eight 16-bit groups
  */

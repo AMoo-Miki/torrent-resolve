@@ -122,6 +122,9 @@ export function isAllowedAddress(address, { byCaller = false } = {}) {
   return !isBlockedByCaller(address.split('%')[0]);
 }
 
+/** @returns {boolean} whether every IPv6 address but a mapped one is refused */
+export const isIpv6Blocked = () => ipv6Blocked;
+
 /** @returns {number} how often the settings have been set, to tell whether they may have changed */
 export function countRuleChanges() {
   return ruleChanges;
@@ -131,7 +134,7 @@ export function countRuleChanges() {
  * @param {unknown} value
  * @returns {string} what kind of thing it is, found without running any of its code
  */
-function kindOf(value) {
+export function kindOf(value) {
   return value === null ? 'null' : typeof value;
 }
 

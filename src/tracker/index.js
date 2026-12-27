@@ -3,6 +3,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { announceUdp } from './udp-tracker.js';
 import { announceHttp } from './http-tracker.js';
 import { Places } from './places.js';
+import { PeerNames } from './peer-names.js';
 
 // Trackers ask for a re-announce cadence via the `interval` field in their announce response
 // (BEP 3 / BEP 15, in seconds) — typically 1800s. A single global timer, shared across every
@@ -60,7 +61,8 @@ const PEERS_PER_TURN = 500;
  * Emits:
  *  - `'peer'` — `{host: string, port: number}`, the tracker's URL, and whether the peer counts as
  *    named by the caller, emitted as each response arrives, each time a peer is named. It does if the
- *    tracker is one of the caller's and is itself at an address that the built-in rules refuse
+ *    tracker is one of the caller's and is itself at an address that the built-in rules refuse. A peer
+ *    that was listed by name is emitted once its address is known
  *  - `'warning'` — `Error`, for one tracker's failure; never fatal to the others
  */
 export class TrackerClient extends EventEmitter {
@@ -105,6 +107,7 @@ export class TrackerClient extends EventEmitter {
 
     this._destroyed = false;
     this._controller = new AbortController();
+    this._names = new PeerNames({ owner: this, signal: this._controller.signal });
     /** @type {Map<string, NodeJS.Timeout>} one independent reannounce timer per tracker URL */
     this._timers = new Map();
     /** @type {Map<string, number>} how often in a row each tracker has failed */
@@ -215,7 +218,7 @@ export class TrackerClient extends EventEmitter {
   /**
    * Emits the peers of one reply, until the client is destroyed. Those of a long one wait in line with
    * the long replies of other trackers, which take turns.
-   * @param {Array<{host: string, port: number}>} peers
+   * @param {import('./http-tracker.js').ListedPeer[]} peers
    * @param {string} url - the tracker that named them
    * @param {boolean} byCaller
    */
@@ -226,7 +229,10 @@ export class TrackerClient extends EventEmitter {
         await this._lastTurn;
       }
       if (this._destroyed) return;
-      for (const peer of peers.slice(from, from + PEERS_PER_TURN)) this._emitPeer(peer, url, byCaller);
+      for (const peer of peers.slice(from, from + PEERS_PER_TURN)) {
+        if ('name' in peer) this._names.add(peer, url, byCaller);
+        else this._emitPeer(peer, url, byCaller);
+      }
     }
   }
 
@@ -253,6 +259,7 @@ export class TrackerClient extends EventEmitter {
     this._timers.clear();
     this._magnetPlaces.clear();
     this._controller.abort();
+    this._names.end();
     this.removeAllListeners();
   }
 }
