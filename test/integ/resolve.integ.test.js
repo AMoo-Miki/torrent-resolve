@@ -11,7 +11,7 @@ import { torrentUrl, magnets } from './fixtures.generated.js';
 // Fixtures come from ./fixtures.generated.js, produced by scripts/refresh-integ-fixtures.js
 // against Debian's own CD/DVD image torrents — about as close to permanently well-seeded as
 // public BitTorrent content gets. Re-run that script (see its header comment) if this suite
-// starts running slowly because its current fixtures' seeders have gone stale.
+// starts failing with a 404 from cdimage.debian.org, or its magnets have lost their seeders.
 
 after(async () => {
   await shutdownSharedDht();
