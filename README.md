@@ -4,9 +4,9 @@ Resolves torrent metadata from a magnet URI, a raw v1 infohash, or an HTTPS `.to
 get back the name, infohash, total size, file list, private flag, and the trackers it used.
 Creation date comes back too, but only for `.torrent` files. See below for why.
 
-It never writes to disk, downloads no pieces, and runs no swarm. Peer discovery is
-`bittorrent-dht` plus a small tracker client in `src/tracker/`. Metadata itself arrives over
-BEP 9, via `bittorrent-protocol` and `ut_metadata`.
+It downloads no pieces and runs no swarm, and writes nothing to disk unless you ask for a DHT
+cache file. `bittorrent-dht` is its only dependency. The tracker client, the code that fetches
+metadata from peers (BEP 9) and the parsers are its own.
 
 ## Install
 
@@ -14,7 +14,7 @@ BEP 9, via `bittorrent-protocol` and `ut_metadata`.
 npm install torrent-resolve
 ```
 
-Node 22 or newer. It uses global `fetch`, `AbortSignal.timeout` and `AbortController`.
+Node 22 or newer. Global `fetch` is used for `.torrent` URLs only.
 
 ## Usage
 
@@ -38,6 +38,11 @@ const c = await resolveInfoHash('08ada5a7a6183aae1e09d831df6748d566095a10', {
 // Takes any of the three and routes it.
 const d = await resolve(input, opts)
 
+// Any lookup or download can be cancelled with `signal`.
+const controller = new AbortController()
+const pending = resolveMagnet('magnet:?xt=urn:btih:...', { signal: controller.signal })
+controller.abort() // `pending` rejects at once, with the signal's reason
+
 // What a magnet says, without looking it up. Synchronous.
 const e = parseMagnet('magnet:?xt=urn:btih:...')
 // { infoHash, trackers, untrustedName }
@@ -60,7 +65,7 @@ await resolveTorrentFile('https://webtorrent.io/torrents/sintel.torrent')
 {
   name: 'Sintel',
   infoHash: '08ada5a7a6183aae1e09d831df6748d566095a10',
-  created: 2017-03-30T23:30:37.000Z,          // Date, or null if the file omits it
+  created: 2017-03-30T23:30:37.000Z,          // Date, or null
   length: 129302391,
   files: [
     { path: 'Sintel/Sintel.de.srt', name: 'Sintel.de.srt', length: 1652, offset: 0 },
@@ -96,13 +101,18 @@ await resolveMagnet('magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a1
 }
 ```
 
-Note there is no `created` key at all, not a `null` one. Everything else matches the `.torrent`
-byte for byte, which is the point: the magnet's `dn` said `Sintel` and so does the result, but the
-result is the one that was checked.
+Note there is no `created` key at all, not a `null` one. `name`, `infoHash`, `length`, `files`
+and `private` are the same as from the `.torrent`, which is the point: the magnet's `dn` said
+`Sintel` and so does the result, but the result is the one that was checked.
 
-`files[].path` is always forward-slash separated, on every platform, matching the torrent itself
-rather than the host you happen to run on. One that starts with a drive letter gets `./` in front,
-as in `./C:/x`, so that on Windows `path.resolve(folder, path)` stays inside the folder.
+`files[].path` is always forward-slash separated, on every platform, whatever host you happen to
+run on. A `\` in the torrent's names separates like `/`. Empty parts and `.` are dropped, and `..`
+removes the part before it. It can remove the torrent's own name, but never climbs above the start,
+so a path stays inside the folder you join it to. A file with an empty path gets the torrent's name
+as its `path`, and after enough `..` a `path` can be empty. One that starts with a drive letter
+gets `./` in front, as in `./C:/x`, so that on Windows `path.resolve(folder, path)` stays inside the
+folder. `name`, of the torrent and of each file, is as the torrent wrote it and can hold `..` or
+slashes: build file paths from `path`.
 
 ### Reading a magnet without a lookup
 
@@ -119,8 +129,9 @@ parseMagnet('magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sin
 
 Nothing is looked up, so `untrustedName` and `trackers` are whatever the author of the link typed:
 don't store or show the name as the torrent's own. `trackers` has every different one in the link,
-while `resolveMagnet` uses at most 100 of them. Don't pass them back as `opts.trackers`: those are
-trusted as your own. Give the link to `resolveMagnet` instead. `parseMagnet` takes `magnet:` and
+while `resolveMagnet` uses at most 100 of them. Don't pass them back as `opts.trackers`, which are
+trusted as your own (see [Which addresses it connects to](#which-addresses-it-connects-to)). Give
+the link to `resolveMagnet` instead. `parseMagnet` takes `magnet:` and
 `stream-magnet:` links, not a bare infohash, and throws `TorrentResolveError` for one it can't read.
 Like `resolveMagnet`, it skips a parameter whose value has an `=` that isn't written as `%3D`.
 
@@ -129,11 +140,30 @@ Like `resolveMagnet`, it skips a parameter whose value has an `=` that isn't wri
 | option | default | |
 |---|---|---|
 | `trackers` | `[]`, but required and non-empty for `resolveInfoHash` | extra announce URLs, merged with the magnet's own |
-| `denylist` | `[]` | announce URLs to drop from the merged list. Exact match, case-insensitive |
+| `denylist` | `[]` | announce URLs to drop from the merged list. Whole URL, ignoring case and surrounding spaces |
 | `timeoutSeconds` | `600` | total budget for the whole attempt |
-| `dhtCacheFile` | off | path to persist the DHT routing table across restarts |
-| `dhtBootstrapNodes` | `[]` | extra `{host, port}` nodes to seed the routing table |
-| `userAgent` | `qBittorrent/5.2.3` | sent to trackers and HTTPS servers |
+| `signal` | none | an `AbortSignal` that cancels the call |
+| `dhtCacheFile` | off | path to persist the DHT routing table across restarts. Counts only on the call that starts the DHT |
+| `dhtBootstrapNodes` | `[]` | extra `{host, port}` nodes to seed the routing table. Counts only on the call that starts the DHT |
+| `userAgent` | `qBittorrent/5.2.3` | sent to HTTP trackers and HTTPS servers |
+
+### Options for `resolveTorrentFile`, and for `resolve` with a URL
+
+| option | default | |
+|---|---|---|
+| `maxBytes` | 4 MB | the largest download accepted |
+| `fetchTimeoutMs` | `30000` | time limit for the whole download |
+| `signal` | none | an `AbortSignal` that cancels the call |
+| `userAgent` | `qBittorrent/5.2.3` | sent to the server |
+
+`signal` works as in `fetch`: the call rejects at once with the signal's own reason.
+
+### Calls that share a search
+
+Calls for the same torrent with equal trackers and `userAgent` share one search while it is young:
+for 60 seconds from its start, or 15 if nobody has named a peer yet. A call that joins doesn't ask
+the trackers again. Each call gets its own copy of the result and keeps its own time limit, and
+cancelling one leaves the others running.
 
 ## Why magnets have no `created`
 
@@ -148,7 +178,13 @@ one. Only `resolveTorrentFile` can populate it, because a real `.torrent` file h
 
 These all live inside the `info` dictionary, so both paths return them.
 
-`length` is the total size in bytes.
+`length` is the total size in bytes. A torrent is refused if a file's length is not written as a
+whole number, is negative, or is too large for a JavaScript number to hold exactly, alone or in the
+total. So is one whose names and paths add up to more than 16 MB. A magnet's metadata can be at
+most 10 MB; a larger one is never downloaded, and the call times out.
+
+`created`, on `.torrent` results, is `null` if the file has no date, or one that is 0, not a
+number, or too large for `Date`.
 
 `files` is `{ path, name, length, offset }[]`, one entry per file. A single-file torrent still
 gets a one-element array.
@@ -157,24 +193,27 @@ gets a one-element array.
 arrived, which means DHT and trackers have already done their work by then, so nothing in this
 library changes behavior based on it.
 
-`trackers` is the list actually used for discovery: the magnet's own announce URLs plus
-`opts.trackers`, minus `opts.denylist` and anything with an unsupported scheme. It records what
-was attempted, not what responded. There is no liveness filtering. At most 100 of the magnet's own
-URLs are used; the ones you pass in are never dropped, and are listed the way you wrote them. On `resolveTorrentFile` it's just the
-announce list embedded in the file.
+`trackers` is the list made for discovery: the magnet's own announce URLs plus `opts.trackers`,
+minus `opts.denylist` and anything that is not an `http:`, `https:`, `udp:`, `ws:` or `wss:` URL.
+It records what was meant to be asked, not what answered: there is no liveness filtering, `ws:` and
+`wss:` trackers are listed but never asked, and so is one at an address that is refused. At most 100
+of the magnet's own URLs are used. The ones you pass in are only dropped if denylisted or not a
+tracker URL, and are listed the way you wrote them. On `resolveTorrentFile` it's just the announce
+list embedded in the file.
 
 ## Trust model
 
 A magnet's `dn` parameter is whatever the person who wrote the link typed, so it never becomes
 the returned `name`. The `name` always comes from the `info` dictionary fetched from a peer,
-which `ut_metadata` verifies by SHA-1 against the infohash before handing it over.
+whose SHA-1 is checked against the infohash before anything in it is used.
 
 `dn` is handed on in only two places, and the property name in both says what it is:
 `TorrentTimeoutError.untrustedName`, a best-effort fallback attached when resolution times out
 having found nothing, and the `untrustedName` that `parseMagnet` returns.
 
-Only v1 (40-hex) infohashes work. v2 and hybrid magnets (`urn:btmh:`) are rejected with an error
-rather than half-handled.
+Only v1 infohashes work: 40 hex characters, or in a magnet also the 32-character base32 form. A
+magnet with nothing but a v2 hash (`urn:btmh:`) is refused. A hybrid one is found by its v1
+infohash.
 
 ## What it does on the network
 
@@ -182,46 +221,105 @@ rather than half-handled.
 `resolveInfoHash` call creates a shared DHT instance and keeps it. Later calls reuse its warm
 routing table instead of bootstrapping again. Call `shutdownSharedDht()` to close it.
 
-**Outbound TCP connections go to whatever peers DHT and trackers return**, to run the BEP 9
-exchange. Every wire and socket is destroyed as soon as one peer wins, the budget runs out, or an
-error occurs, with one exception. On Windows, closing a connection that is still being made can
-freeze the program, so those are left to finish or fail. They keep the process alive meanwhile
-(`unref()` doesn't prevent it on Windows), and `shutdownSharedDht()` doesn't close them. A script
-usually ends about half a minute after its last lookup, but after heavy use it took up to two
+**Outbound TCP connections go to the peers that DHT and trackers return**, except at
+[refused addresses](#which-addresses-it-connects-to), to run the BEP 9 exchange. A search's
+connections are closed as soon as one peer hands over the metadata, or the last call waiting for it
+runs out of time or is cancelled, with one exception. On Windows, closing a connection that is still
+being made can freeze the program, so those are left to finish or fail. They keep the process alive
+meanwhile (`unref()` doesn't prevent it on Windows), and `shutdownSharedDht()` doesn't close them. A
+script usually ends about half a minute after its last lookup, but after heavy use it took up to two
 minutes. `process.exit()` isn't reliably faster, because Windows closes them all first.
 
 **At most 1,000 peer connections are open at once**, over the whole program.
 `configure({ maxConnections })` changes that. One lookup holds at most 150, or three quarters of
 the limit if that is less, and the last quarter is kept for lookups holding fewer than 10. One host
-gets at most 4, and a lookup starts at most 20 new ones every half second. Connections left
+(for IPv6, one /64 network) gets at most 4, and a lookup starts at most 20 new ones every half
+second. A connection that gets nowhere is ended when another peer needs its place. Connections left
 half-made count towards the limit, so on Windows a new lookup may have to wait for a place after a
 great many lookups in a short time, or after only two with a limit of 40 or less.
 
 **Each UDP tracker announce opens its own socket and closes it before returning.** No session
-state, no connection-id caching. One attempt gives up after about 5 seconds instead of BEP 15's
-much slower schedule, because the retry budget lives a level above.
+state, no connection-id caching. Each of its two requests is sent once and waited for about 5
+seconds, instead of BEP 15's much slower schedule, because the retry budget lives a level above.
 
 **Each tracker is re-announced on its own clock**, timed from the `interval` that tracker
 returned, clamped to between 60 seconds and 30 minutes, defaulting to 30 minutes if it didn't
 send one. A tracker asking for 1800 seconds gets announced about once per session rather than
-dozens of times. A slow or dead tracker delays only its own next announce, except that at most 50 of
-a magnet's own trackers are asked at once and the rest wait their turn. The ones you pass in never
-wait for that.
+dozens of times. A tracker that failed is asked again after 15 seconds, then twice as long each
+time up to 30 minutes, with a little added at random, or later if it asks for that, up to a day. One
+that says never to retry, or whose URL can't be used, is not asked again.
 
-**`resolveTorrentFile` is HTTPS only** and rejects `http:`, `file:` and everything else. It
-streams the body with a 4 MB cap (`opts.maxBytes` to change it) and aborts rather than buffering
-whatever a server decides to send. Real `.torrent` files are almost always under 1 MB.
+A slow or dead tracker delays only its own next announce, with two exceptions. At most 50 of a
+magnet's own trackers are asked at once and the rest wait their turn; the ones you pass in never
+wait for that. And a tracker's name is looked up once and remembered for a few minutes, only a few
+at a time, so slow names can delay other trackers, mostly those of the same lookup.
+
+From one tracker reply at most 200 peers are used, and only those given as an IP address.
+
+**`resolveTorrentFile` takes only an `https:` URL** and rejects `http:`, `file:` and everything
+else. Redirects are followed, but only to `https:`: a download can't be checked against an infohash,
+so nobody on the way may change it. It streams the body with a 4 MB cap (`opts.maxBytes`
+to change it) and aborts rather than buffering whatever a server decides to send. Real `.torrent`
+files are almost always under 1 MB.
+
+## Which addresses it connects to
+
+A magnet is written by a stranger, so it must not reach the network your program runs on. Private,
+local and otherwise special addresses, and the machine's own addresses, are refused for a magnet's
+trackers, for peers, and for DHT nodes that others name.
+
+Trackers in `opts.trackers` are the exception, and so are the peers of one that is itself at such an
+address. If such a tracker redirects to another host, that host is treated as a stranger's. So don't
+pass trackers from strangers as `opts.trackers`.
+
+Of a tracker's name that has both public addresses and refused ones, only the public ones are used,
+for the trackers in `opts.trackers` too. If you block all its public ones with the settings below,
+the name counts as one that has only the others. A name with more than ten public addresses is refused
+then.
+
+You can refuse more:
+
+```js
+configure({
+  blockedNetworks: ['203.0.113.0/24'],  // your network's own public addresses, say
+  blockIpv6: true,
+})
+```
+
+Both hold for your own trackers too. A setting holds for what is named after it, so call this before
+the first lookup. A new `blockedNetworks` list replaces the old one. It is meant for up to about
+1,000 networks.
+
+What stays reachable, unless you list its network: other local machines that have public addresses,
+the public address of your router, and a NAT64 prefix of your network's own inside public IPv6
+space. Blocking `127.0.0.0/8` or `::1` also blocks `0.0.0.0` and `::`.
+
+The URL you give `resolveTorrentFile` and its redirects may lead to any address, and neither option
+holds for them.
+
+Some VPN and filter programs answer DNS with `198.18.x.x` or `0.0.0.0`. With one of those, every
+tracker that a magnet names by host name is refused.
+
+## Proxies
+
+`NODE_USE_ENV_PROXY` holds for HTTP trackers from Node 22.21 and 24.5 on. UDP trackers, peers and
+DHT never use a proxy. Through a proxy, the proxy decides what a public name leads to. Where only
+the proxy can look names up, a magnet's HTTP trackers don't work unless you pass them in
+`opts.trackers`.
+
+The options of `http.globalAgent` and `https.globalAgent` hold for HTTP trackers, except `lookup`,
+`keepAlive` and `timeout`. A dispatcher set with `undici` doesn't.
 
 ## The shared DHT
 
 One `DHT` instance serves every call in the process. `bittorrent-dht` supports concurrent lookups
 on a single instance, so this is what makes repeated and parallel resolutions fast: there's no
-bootstrap cost after the first one.
+bootstrap cost after the first one. It only looks for peers, and answers no request from others.
 
 Nothing is written to disk unless you pass `opts.dhtCacheFile`. With it set, the routing table is
-restored on startup (via `addNode()`) and saved back automatically when the shared DHT shuts down
-(via `toJSON()`), written atomically (temp file + rename) so a crash mid-write can't corrupt an
-existing cache.
+restored on startup (via `addNode()`) and saved back by `shutdownSharedDht()` (via `toJSON()`),
+written atomically (temp file + rename) so a crash mid-write can't corrupt an existing cache. An
+empty table never replaces an existing file.
 
 To warm-start from another client's cache, such as aria2's `~/.aria2/dht.dat`, extract the
 `{host, port}` pairs yourself and pass them as `opts.dhtBootstrapNodes`. This library won't parse
@@ -230,19 +328,19 @@ break silently whenever aria2 changed it.
 
 ## Client identity
 
-HTTPS downloads and tracker announces send `qBittorrent/5.2.3`, and the peer wire handshake uses
-the matching `-qB5230-` prefix. Both live in `src/client-identity.js`. Some trackers and peers are
-picky about clients they don't recognize.
+HTTPS downloads and HTTP tracker announces send `qBittorrent/5.2.3`, and the peer wire handshake
+uses the matching `-qB5230-` prefix. Both live in `src/client-identity.js`. Some trackers and
+peers are picky about clients they don't recognize.
 
 This is a compatibility choice rather than anything the protocol requires, and it goes stale as
-qBittorrent ships new versions. Override it with `opts.userAgent`.
+qBittorrent ships new versions. Override the `User-Agent` with `opts.userAgent`.
 
 ## TypeScript
 
 The source is JavaScript with JSDoc annotations. `.d.ts` files are generated from those
 annotations by `tsc --checkJs --strict`, so TypeScript is a devDependency only and JS consumers
-get no build step. `npm run build` regenerates `dist/`, and `prepare` runs it on install and
-publish.
+get no build step. `npm run build` regenerates `dist/`, and `prepare` runs it on `npm install` in a
+checkout and before publishing.
 
 Type-checking the JSDoc under `strict` also keeps the annotations honest. It caught a real bug
 during development, where `opts.userAgent` was documented but never actually threaded through to
@@ -252,13 +350,14 @@ the magnet path.
 
 ```
 npm test                     # unit + integ + combined coverage report (text/lcov/html)
-npm run test:unit            # mocked, no network
+npm run test:unit            # fakes and local stubs, no internet
 npm run test:integ           # always live: real DHT, real trackers, real network
 npm run refresh-integ-fixtures   # regenerate test/integ/fixtures.generated.js from fresh sources
 ```
 
-Unit tests (`test/*.test.js`) mock every network boundary (DHT, trackers, peer wire protocol,
-HTTPS) and never touch the real internet. Integ tests (`test/integ/*.test.js`) do the opposite —
+Unit tests (`test/*.test.js`) stand in for every network boundary (DHT, trackers, peer wire
+protocol, HTTPS) with fakes or stubs on 127.0.0.1, and never touch the real internet. Integ tests
+(`test/integ/*.test.js`) do the opposite —
 nothing is mocked, and they always run against the real network; there's no toggle to make them
 mocked, since a mocked "integ" test wouldn't be testing anything integ tests exist to catch
 (protocol drift against real peers/trackers/DHT).
@@ -266,8 +365,8 @@ mocked, since a mocked "integ" test wouldn't be testing anything integ tests exi
 Integ fixtures are hardcoded magnet URIs and a `.torrent` URL in
 `test/integ/fixtures.generated.js`, generated by `scripts/refresh-integ-fixtures.js` from Debian's
 own CD/DVD image torrents — about as close to permanently well-seeded as public BitTorrent
-content gets. Re-run that script when the integ suite starts running slowly because its current
-fixtures' seeders have gone stale; see the script's header comment for what it does.
+content gets. Re-run that script when the `.torrent` URL returns 404 or the magnets lose their
+seeders; see the script's header comment for what it does.
 
 `npm test` collects V8 coverage from both suites into a shared temp directory
 (`c8 --temp-directory ... --no-clean` on the second run) and produces one merged report from

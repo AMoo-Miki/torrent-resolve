@@ -2,13 +2,18 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import dgram from 'node:dgram';
+import { EventEmitter } from 'node:events';
+import net from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import bencode from 'bencode';
+import { fetchMetadataFromPeer } from '../src/metadata-exchange.js';
+import { resolveByInfoHash } from '../src/resolve-magnet.js';
 import { getSharedDht, shutdownSharedDht } from '../src/shared-dht.js';
 import { PeerDiscovery } from '../src/peer-discovery.js';
+import { FakeSocket, settle, watch } from './helpers/fake-socket.js';
 import { compact, keepOffTheNetwork, pause, reply, stubNode, until } from './helpers/dht-stub.js';
 import { PUBLIC, PUBLIC_2, standForPublicUdp } from './helpers/public-udp.js';
 import { runChild, runSource } from './helpers/run-child.js';
@@ -78,9 +83,10 @@ for (const packet of [
 ]) {
   for (const from of ['stranger', 'asked']) {
     test(`the ${packet} packet from ${from === 'asked' ? 'a node we asked' : 'a stranger'} does no harm`, async () => {
-      const { peers } = await runChild('dht-attack.js', [packet, from], { timeoutMs: 20_000 });
+      const { peers, before, after } = await runChild('dht-attack.js', [packet, from], { timeoutMs: 20_000 });
       // A lookup may tell of a peer more than once.
       assert.deepEqual([...new Set(peers)], ['127.0.0.1:4321']);
+      assert.deepEqual(after, before);
     });
   }
 }
@@ -390,4 +396,105 @@ test('shutdownSharedDht closes the socket, and nothing keeps the process alive',
   );
   assert.equal(failure, null);
   assert.deepEqual(results, [{ closed: true }]);
+});
+
+/** A lookup with the shared DHT, whose discovery only records itself and names `peers`. */
+function search(peers = []) {
+  /** @type {any[]} the DHT of each search that was started */
+  const dhts = [];
+  class Discovery extends EventEmitter {
+    constructor({ dht }) {
+      super();
+      dhts.push(dht);
+    }
+    start() {
+      for (const peer of peers) this.emit('peer', peer);
+    }
+    destroy() {}
+  }
+  const deps = { getSharedDht, PeerDiscovery: Discovery, fetchMetadataFromPeer };
+  const controller = new AbortController();
+  const args = { infoHash: 'cd'.repeat(20), magnetAnnounce: [], untrustedName: null };
+  const call = () => watch(resolveByInfoHash({ ...args, opts: { signal: controller.signal } }, deps));
+  return { call, dhts, controller };
+}
+
+test('an identical call after shutdownSharedDht uses a new DHT', async () => {
+  const { call, dhts, controller } = search();
+  const first = call();
+  await until(() => dhts.length === 1, 'the first search');
+  await shutdownSharedDht();
+
+  const second = call();
+  await until(() => dhts.length === 2, 'a search of its own for the second call');
+  assert.notEqual(dhts[1], dhts[0]);
+  assert.equal(typeof dhts[1].address().port, 'number');
+  controller.abort();
+  await settle();
+  assert.deepEqual([first.state, second.state], ['rejected', 'rejected']);
+});
+
+test('on Windows, neither a search that ends nor shutdownSharedDht closes a half-made connection', async (t) => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  t.after(() => Object.defineProperty(process, 'platform', platform));
+  const sockets = [];
+  t.mock.method(net, 'connect', () => {
+    const socket = new FakeSocket();
+    sockets.push(socket);
+    return socket;
+  });
+  const { call, controller } = search(Array.from({ length: 20 }, (_, n) => ({ host: `192.0.2.${n + 1}`, port: 1 })));
+  const seen = call();
+  // Gives the slots back also when an assertion fails.
+  t.after(async () => {
+    controller.abort();
+    await settle();
+    for (const socket of sockets) socket.emit('close');
+  });
+  await until(() => sockets.length === 20, 'the connections to be started');
+
+  controller.abort();
+  // At once: nothing has to happen to the sockets first.
+  await settle();
+  assert.equal(seen.state, 'rejected');
+  const shutdown = watch(shutdownSharedDht());
+  await until(() => shutdown.state === 'resolved', 'the shutdown');
+  assert.deepEqual(
+    sockets.map((socket) => [socket.destroyCount, socket.connecting]),
+    Array(20).fill([0, true]),
+  );
+});
+
+test('replies that nobody asked for, and replies from another port, leave the routing table as it was', async (t) => {
+  const node = await stub(() => null);
+  const made = watchSockets(t);
+  const dht = await getSharedDht();
+  let arrived = 0;
+  made[0].on('message', () => {
+    arrived += 1;
+  });
+  const port = dht.address().port;
+  const strangers = await Promise.all(Array.from({ length: 10 }, () => stub()));
+  const table = () => dht.toJSON().nodes.map((known) => `${known.host}:${known.port}`);
+  const before = table();
+
+  // Queries whose numbers are then used by others, from the same address and another port.
+  const errors = Array.from(
+    { length: 20 },
+    () => new Promise((resolve) => dht._rpc.query(node, { q: 'ping' }, (err) => resolve(err?.code ?? 'taken'))),
+  );
+  await until(() => node.received.length === 20, 'the queries');
+  for (const [n, packet] of node.received.entries()) {
+    strangers[n % 10].send(reply(bencode.decode(packet), { id: randomBytes(20) }), port);
+  }
+
+  // Sent a few at a time, so that none is lost before it is read.
+  for (let n = 0; n < 1_000; n += 10) {
+    for (const stranger of strangers) stranger.send(reply({ t: randomBytes(2) }, { id: randomBytes(20) }), port);
+    await until(() => arrived >= 20 + n + 10, 'the replies to arrive');
+  }
+
+  assert.deepEqual(await Promise.all(errors), Array(20).fill('ETIMEDOUT'));
+  assert.deepEqual(table(), before);
 });

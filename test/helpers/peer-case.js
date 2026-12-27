@@ -121,7 +121,29 @@ function paddedHandshake(size, length) {
   return data;
 }
 
+/** What can stand where the dictionary of an extended message belongs. */
+const NOT_MESSAGES = {
+  'an integer': 'i5e',
+  'a list': 'li1ee',
+  'a string': '3:abc',
+  nothing: '',
+  'no bencode': 'nonsense',
+  'a list of negative length': 'l-3:',
+  'a dictionary of negative length': 'd-3:',
+  'a dictionary with no end': 'd8:msg_type',
+};
+
 const cases = {
+  'not a message': async (which) => {
+    const states = {};
+    for (const [kind, text] of Object.entries(NOT_MESSAGES)) {
+      const behaviour = which === 'handshake' ? afterHandshake(extended(0, text)) : oddPiece(text);
+      const outcome = await attemptAt(behaviour, { timeoutMs: 3_000 });
+      states[kind] = outcome.state === 'resolved' ? 'resolved' : outcome.message;
+    }
+    await pause();
+    return { states, honest: await honestWorks() };
+  },
   today: async (name) => {
     const outcome = await attemptAt(today[name], { timeoutMs: 300 });
     await pause();

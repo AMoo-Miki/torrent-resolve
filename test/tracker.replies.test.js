@@ -62,7 +62,7 @@ const ANNOUNCE_SCRIPT = `
     try {
       outcome = await announceHttp(url, opts);
     } catch (error) {
-      outcome = { error: error.message };
+      outcome = { error: error.message, retryAfterMs: error.retryAfterMs ?? null };
     }
     console.log(JSON.stringify({ ...outcome, warnings, cpuMs: cpuTime() - started }));
   }
@@ -80,21 +80,49 @@ async function announceInChild(replies) {
 const WRONG_TYPES = {
   'an integer': 2_000_000_000,
   'a list': [1, 2],
-  'a dictionary with a huge length': { length: 2_000_000_000 },
+  'a dictionary': { ['__proto__']: 1, toString: 1, length: 2_000_000_000 },
 };
 
+const NOTHING_WRONG = { peers: [GOOD], interval: null, warnings: [] };
+
+// Each field of a reply, a reply that holds `value` there, and what it gives. A function is for what
+// differs between the kinds of value.
+/** @type {Array<[string, (value: any) => object, object|((value: any) => object)]>} */
+const FIELDS = [
+  ['failure reason', (value) => ({ 'failure reason': value, peers: COMPACT_PEER }), NOTHING_WRONG],
+  ['warning message', (value) => ({ 'warning message': value, peers: COMPACT_PEER }), NOTHING_WRONG],
+  [
+    'retry in',
+    (value) => ({ 'failure reason': 'busy', 'retry in': value }),
+    // Only a number is a time to wait, here one of minutes.
+    (value) => ({ retryAfterMs: typeof value === 'number' ? value * 60_000 : null }),
+  ],
+  [
+    'interval',
+    (value) => ({ interval: value, peers: COMPACT_PEER }),
+    (value) => ({ ...NOTHING_WRONG, interval: typeof value === 'number' ? value : null }),
+  ],
+  [
+    'min interval',
+    (value) => ({ 'min interval': value, peers: COMPACT_PEER }),
+    (value) => ({ ...NOTHING_WRONG, interval: typeof value === 'number' ? value : null }),
+  ],
+  ['peers', (value) => ({ peers: value }), { ...NOTHING_WRONG, peers: [] }],
+  ['peers6', (value) => ({ peers: COMPACT_PEER, peers6: value }), NOTHING_WRONG],
+  ['a listed peer', (value) => ({ peers: [value, GOOD_ENTRY] }), NOTHING_WRONG],
+  ['a listed ip', (value) => ({ peers: [{ ip: value, port: 1 }, GOOD_ENTRY] }), NOTHING_WRONG],
+  ['a listed port', (value) => ({ peers: [{ ip: '9.9.9.9', port: value }, GOOD_ENTRY] }), NOTHING_WRONG],
+];
+
 for (const [type, value] of Object.entries(WRONG_TYPES)) {
-  for (const [field, reply] of Object.entries({
-    'failure reason': { 'failure reason': value, peers: COMPACT_PEER },
-    'warning message': { 'warning message': value, peers: COMPACT_PEER },
-    'a listed ip': { peers: [{ ip: value, port: 1 }, GOOD_ENTRY] },
-  })) {
+  for (const [field, reply, expected] of FIELDS) {
     test(`${field} that is ${type} does no harm`, async () => {
-      const { results, failure } = await announceInChild([reply]);
+      const { results, failure } = await announceInChild([reply(value)]);
       assert.equal(failure, null);
-      assert.equal(results[0].error, undefined);
-      assert.deepEqual(results[0].peers, [GOOD]);
-      assert.deepEqual(results[0].warnings, []);
+      const wanted = typeof expected === 'function' ? expected(value) : expected;
+      const got = Object.fromEntries(Object.keys(wanted).map((key) => [key, results[0][key]]));
+      assert.deepEqual(got, wanted);
+      assert.equal(results[0].error !== undefined, 'retryAfterMs' in wanted, results[0].error);
     });
   }
 }

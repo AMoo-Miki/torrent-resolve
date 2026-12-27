@@ -44,6 +44,8 @@ instructions given mid-task. If you find yourself about to break one, stop.
    permission for the next one. And never bypass the pre-commit hook (`--no-verify`,
    `SKIP_SIMPLE_GIT_HOOKS=1`): it runs lint, build and tests, so skipping it is skipping the
    gates. If the hook fails, fix what it caught.
+   One standing exception: the agent orchestrating the work may commit a unit to its own local branch,
+   so that a reviewer can check it. Never to `main`, and never pushed. Merging it needs a request.
 2. **Never run `npm publish` or `npm login`.** Not for the first release, not for any release
    after. npm's unpublish window is 72 hours and mirrors keep copies regardless, so a bad publish
    is permanent in practice. Publishing is the user's action, always.
@@ -72,12 +74,14 @@ instructions given mid-task. If you find yourself about to break one, stop.
    the next read lie to you.
 6. **Untrusted stays untrusted.** Peer data, tracker responses, a magnet's `dn`, HTTP response
    bodies. Nothing becomes a returned field unless it came from an info dict whose sha1 matched
-   the infohash. `dn` has exactly one sanctioned use: the explicitly-labeled
-   `TorrentTimeoutError.untrustedName` fallback.
+   the infohash. `dn` has exactly two sanctioned uses, both explicitly labeled: the
+   `TorrentTimeoutError.untrustedName` fallback, and the `untrustedName` that `parseMagnet` returns.
 7. **Whatever a call opens, that call closes** — sockets, wires, tracker clients, timers — on
-   the success path, the failure path, and the abort path. The shared DHT is the single
-   deliberate exception, and `shutdownSharedDht()` is how it closes. A test that passes while
-   leaking a handle is a test that has not checked the thing that matters.
+   the success path, the failure path, and the abort path. A search that several calls share is
+   closed when the last of them leaves. There are two deliberate exceptions: the shared DHT, which
+   `shutdownSharedDht()` closes, and on Windows a peer connection still being made, which is left to
+   finish or fail because closing it can freeze the program. A test that passes while leaking a
+   handle is a test that has not checked the thing that matters.
 8. **No internal-document citations in code comments or commits.** Never `// per AGENTS.md rule
    6` or `// see the option-surfacing section`. Section numbers drift and files get rewritten; a
    citation to one is a dangling pointer the moment it moves. State the rationale directly, in
@@ -166,17 +170,28 @@ npm run build    # tsc --checkJs --strict, must be clean
 npm run lint     # biome
 ```
 
-`npm test` runs `test:unit` (mocked, no network) then `test:integ` (always live — real DHT, real
-trackers, real network; there is no mocked/live toggle on integ, that is the entire point of
-having a separate suite) and merges both runs' V8 coverage into one report under
+`npm test` runs `test:unit` (fakes and stubs on 127.0.0.1, no internet) then `test:integ` (always
+live — real DHT, real trackers, real network; there is no mocked/live toggle on integ, that is the
+entire point of having a separate suite) and merges both runs' V8 coverage into one report under
 `coverage/report`. The unit suite cannot see protocol drift against real peers, which is what
 integ exists to catch — so a full `npm test` is required before claiming anything that touches
 DHT, trackers, the wire protocol, or metadata exchange is done; `npm run test:unit` alone is not
 enough for those changes. Integ fixtures (`test/integ/fixtures.generated.js`) are hardcoded
 magnet/torrent URLs sourced from Debian's own CD/DVD image torrents — see
 `scripts/refresh-integ-fixtures.js`'s header comment for why, and re-run it
-(`npm run refresh-integ-fixtures`) if the integ suite starts running slowly because its current
-fixtures' seeders have gone stale.
+(`npm run refresh-integ-fixtures`) when they go stale. That happens with every Debian point release:
+the URLs live under `current/`, so the `.torrent` fixture starts returning HTTP 404, and the old
+images gradually lose their seeders. A 404 from `cdimage.debian.org` means refresh the fixtures. A
+timeout does not: find out what the peers did before blaming the network. A "flaky" timeout here was
+once a real bug, in which a peer that failed was never tried again.
+
+CI and the release job run `npm run test:unit` only, so a third-party outage or a stale fixture cannot
+block a release. The consequence is that nothing automated runs the integ suite except the pre-commit
+hook on a developer's machine. Run it before asking for a Release PR to be merged.
+
+**Full output visibility.** No `head`/`tail`/`grep`/`jq -r`-filtered streams, no `2>/dev/null`, no
+silent redirects; use `tee` with `set -o pipefail`. The test is: can the user see every byte this
+emitted?
 
 Then report in this shape.
 
@@ -209,16 +224,22 @@ major bump can break at edit time in ways the lockfile will not tell you about.
 
 **Pinning style: caret for >= 1.0, exact for < 1.0.** The lockfile is the reproducibility
 guarantee for this repo, and carets let patches and minors flow without re-touching
-`package.json`. Pre-1.0 packages get exact pins because `0.x` releases break semver convention —
-assume any bump is potentially breaking. Do not "tighten" the carets to exact pins as a supply
-chain measure: a published library's lockfile is never used by its consumers, so exact pins buy
-them nothing, while preventing npm from deduplicating and blocking transitive security fixes from
-reaching them without a release from us. That cost is real here — anyone using this alongside
-`webtorrent` depends on the same packages through both.
+`package.json`. Pre-1.0 packages get exact pins because semver makes no stability promise below
+`1.0.0`: any `0.x` bump may break, and that is within the spec. Do not "tighten" the carets to exact
+pins as a supply chain measure: a published library's lockfile is never used by its consumers, so
+exact pins buy them nothing, while preventing npm from deduplicating and blocking transitive security
+fixes from reaching them without a release from us. That cost is real here — anyone using this
+alongside `webtorrent` depends on the same packages through both.
+
+**Read `npm audit --omit=dev` separately from `npm audit`.** The first is what reaches consumers, and
+anything in it is urgent. The second adds our own tooling: fix what has a fix, but do not accept
+`npm audit fix --force` without reading it, since its "fix" can be a major downgrade.
 
 `@types/node` tracks `engines.node`, not the newest published version. `engines` says `>=22`, so
 the types are `^22`. Types ahead of the runtime mislead the type checker into accepting APIs that
-crash for users on the version we claim to support.
+crash for users on the version we claim to support. Node 22 reaches end of life on 2027-04-30. Raising
+the floor to 24 after that is a breaking change, so it needs a major version, and `engines.node`,
+`@types/node`, the CI matrix and the README move together.
 
 **Do not replace `src/tracker/` with `bittorrent-tracker`.** It is the obvious-looking
 simplification and it has been considered. Reaching its client-side announce logic also installs a
@@ -277,6 +298,8 @@ top of `.github/workflows/release.yml`; do not reinvent it here or attempt to au
 
 Breaking, for the purposes of the `!` marker, includes removing or renaming a result field,
 renaming or re-typing an option, tightening what an argument accepts, and raising `engines.node`.
+More widely, a change is breaking if any call that works today stops working or gives something else,
+also for undocumented behaviour that users can reach, and also when the reason is security.
 
 ---
 
@@ -288,15 +311,5 @@ expression; put an `await` between the comment and the expression and the hint s
 applying — no error, just a wrong inferred type.
 
 Ambient module declarations for untyped dependencies live in `types/`, not `src/`. `files`
-publishes `src/`, and shipping `declare module 'magnet-uri'` to consumers would suppress type
+publishes `src/`, and shipping `declare module 'bittorrent-dht'` to consumers would suppress type
 errors in their code.
-
----
-
-## Tells — each of these is a STOP, not a plan
-
-"probably fine" · "quick" · "easy win" · "good enough for now" · "I'll tidy it later" · "let's
-just lump these" · "to avoid another round" · "they'll likely accept the smaller fix" · "should
-be" · "IIRC" · "I think it defaults to" · "the tests will catch it" · "rather than keep guessing,
-let me actually capture the error" — that last one is the correct *first* move; if you are writing
-it after a failed edit, MANDATORY #5 was already broken.

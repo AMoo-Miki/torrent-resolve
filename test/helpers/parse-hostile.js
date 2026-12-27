@@ -3,6 +3,7 @@
  * Run as its own process, with a memory limit and a timeout.
  */
 import { parseTorrentBuffer } from '../../src/parse-torrent-buffer.js';
+import { resolveTorrentFile } from '../../src/torrent-file.js';
 import { cpuTime } from './cpu-time.js';
 import { encode, raw } from './torrent-bytes.js';
 
@@ -37,11 +38,41 @@ const cases = {
     torrent({
       files: [file(raw(`l${1024 * 1024}:${'a'.repeat(1024 * 1024)}${'1:b2:..'.repeat(100_000)}e`))],
     }),
+  bothPathForms: () =>
+    torrent({
+      files: Array.from({ length: 100_000 }, (_, i) => ({ length: 1, path: ['old'], 'path.utf-8': [`f${i}`] })),
+    }),
   onlySeparators: () => torrent({ files: [file(['/'.repeat(10_000_000)])] }),
   negativeLengthList: () => Buffer.from('l-3:'),
   negativeLengthDictionary: () => Buffer.from('d-3:'),
   negativeLengthInInfo: () => Buffer.from('d4:infod-3:'),
 };
+
+/** Torrents that are given to `resolveTorrentFile`, as a server's reply that the caller lets be large. */
+const downloads = {
+  // One more part than 16 MB holds, at 2 bytes each in the file.
+  millionsOfEmptyParts: () => torrent({ name: '', files: [file(repeated(17_000_000, ''))] }),
+  // 100 bytes of which none is UTF-8, repeated in front of 320,000 paths.
+  longInvalidNameManyFiles: () =>
+    torrent({ name: Buffer.alloc(1_000, 0xff), files: raw(`l${'d6:lengthi0e4:pathl1:bee'.repeat(320_000)}e`) }),
+};
+
+/** @param {Uint8Array} body */
+async function download(body) {
+  globalThis.fetch = async () => new Response(Buffer.from(body));
+  try {
+    const result = await resolveTorrentFile('https://example.com/a.torrent', { maxBytes: 64 * 1024 * 1024 });
+    return { files: result.files.length };
+  } catch (error) {
+    const { name, cause } = /** @type {any} */ (error);
+    return { error: name, message: cause?.message };
+  }
+}
+
+if (process.argv[2] in downloads) {
+  process.stdout.write(JSON.stringify(await download(downloads[process.argv[2]]())));
+  process.exit(0);
+}
 
 const input = cases[process.argv[2]]();
 let outcome;
@@ -49,7 +80,8 @@ const started = cpuTime();
 try {
   const result = parseTorrentBuffer(input);
   const cpuMs = cpuTime() - started;
-  outcome = { files: result.files.length, pathLength: result.files[0].path.length, cpuMs };
+  const last = result.files.at(-1);
+  outcome = { files: result.files.length, pathLength: result.files[0].path.length, last, cpuMs };
 } catch (error) {
   const { name, message } = /** @type {Error} */ (error);
   outcome = { error: name, message };

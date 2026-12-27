@@ -4,7 +4,6 @@ import { test } from 'node:test';
 import { parseTorrentBuffer } from '../src/parse-torrent-buffer.js';
 import { TorrentResolveError } from '../src/errors.js';
 import { resolveTorrentFile } from '../src/torrent-file.js';
-import { cpuTime } from './helpers/cpu-time.js';
 import { seededRandom } from './helpers/bencode-trees.js';
 import { runChild } from './helpers/run-child.js';
 import { encode, pairs, raw, sha1 } from './helpers/torrent-bytes.js';
@@ -159,15 +158,20 @@ test('a path with a million parts that is within the limit is joined, in 256 MB 
   assert.deepEqual({ files, pathLength }, { files: 1, pathLength: 'n'.length + 2 * 1_000_000 });
 });
 
-test('accepts 100,000 files with both forms of the path within a few seconds', () => {
-  const files = Array.from({ length: 100_000 }, (_, i) => ({ length: 1, path: ['old'], 'path.utf-8': [`f${i}`] }));
-  const input = encode({ info: { name: 'n', 'piece length': 1, pieces: 'x', files } });
-  const started = cpuTime();
-  const result = parseTorrentBuffer(input);
-  assert.ok(cpuTime() - started < 10_000);
-  assert.equal(result.files.length, 100_000);
-  assert.deepEqual(result.files[99_999], { path: 'n/f99999', name: 'f99999', length: 1, offset: 99_999 });
+test('accepts 100,000 files with both forms of the path within a few seconds', async () => {
+  const { files, last, cpuMs } = await runChild('parse-hostile.js', ['bothPathForms']);
+  assert.ok(cpuMs < 10_000, `${cpuMs} ms`);
+  assert.equal(files, 100_000);
+  assert.deepEqual(last, { path: 'n/f99999', name: 'f99999', length: 1, offset: 99_999 });
 });
+
+for (const name of ['millionsOfEmptyParts', 'longInvalidNameManyFiles']) {
+  test(`resolveTorrentFile gives a clean TorrentResolveError in 256 MB of memory: ${name}`, async () => {
+    const outcome = await runChild('parse-hostile.js', [name]);
+    assert.equal(outcome.error, 'TorrentResolveError');
+    assert.match(outcome.message, /16 MB/);
+  });
+}
 
 test('an info that is missing or not a dictionary is rejected', () => {
   for (const info of [undefined, 0, 5, '', 'abc', [], [BASE]]) {
@@ -237,6 +241,28 @@ for (const [label, run, expected] of FIELDS) {
     }
   });
 }
+
+// Numbers written as no encoder writes them. 0 means the same as absent; any other is an integer.
+const ODD_ZEROES = ['ie', 'i-e', 'i-0e', 'i0.5e', 'i00e'];
+const ODD_NUMBERS = ['i+5e', 'i5.9e', 'i-5e', `i${'9'.repeat(400)}e`];
+
+test('odd numbers in fields that are not returned change nothing, or are refused by name', () => {
+  const plain = parse();
+  // The infohash is of the bytes, so a key added to info changes it, and nothing else.
+  const inInfo = (/** @type {any} */ value) => {
+    const { infoHash: _, ...rest } = parse({ unused: value });
+    return rest;
+  };
+  const { infoHash: _, ...plainInfo } = plain;
+  for (const text of [...ODD_ZEROES, ...ODD_NUMBERS]) {
+    assert.deepEqual(parse({}, { comment: raw(text) }), plain, text);
+    assert.deepEqual(inInfo(raw(text)), plainInfo, text);
+  }
+  for (const field of ['created by', 'url-list']) {
+    for (const text of ODD_ZEROES) assert.deepEqual(parse({}, { [field]: raw(text) }), plain, `${field} ${text}`);
+    for (const text of ODD_NUMBERS) rejects(() => parse({}, { [field]: raw(text) }), field);
+  }
+});
 
 test('what the accepted odd forms give', () => {
   assert.equal(parse({ private: '' }).private, true);

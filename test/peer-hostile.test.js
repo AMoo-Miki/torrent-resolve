@@ -42,6 +42,20 @@ for (const [field, resolving] of Object.entries(goesOn)) {
   });
 }
 
+test('an extended handshake that is no dictionary ends the attempt, and the process stays', async () => {
+  const { states, honest } = await run('not a message', 'handshake');
+  assert.equal(Object.keys(states).length, 8);
+  for (const [kind, state] of Object.entries(states)) assert.match(state, /^the peer /, kind);
+  assert.equal(honest, true);
+});
+
+test('a metadata message that is no dictionary is ignored, and the piece that follows is taken', async () => {
+  const { states, honest } = await run('not a message', 'piece');
+  assert.equal(Object.keys(states).length, 8);
+  for (const [kind, state] of Object.entries(states)) assert.equal(state, 'resolved', kind);
+  assert.equal(honest, true);
+});
+
 test('a peer that cannot help ends the attempt for that reason, and not at its time limit', async () => {
   const outcomes = await run('hopeless');
   assert.equal(Object.keys(outcomes).length, 14);

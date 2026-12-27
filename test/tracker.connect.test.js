@@ -6,10 +6,12 @@ import { getEventListeners, once } from 'node:events';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import zlib from 'node:zlib';
 import { TorrentResolveError } from '../src/errors.js';
+import { readBody } from '../src/tracker/http-request.js';
 import { announceHttp } from '../src/tracker/http-tracker.js';
 import { TrackerNames } from '../src/tracker/names.js';
 import { mockClock } from './helpers/mock-clock.js';
@@ -703,7 +705,7 @@ test('a tracker at an IPv6 address, or with a name for one, is reached', async (
 });
 
 test('a reply in very many pieces is refused soon, and memory stays low', async (t) => {
-  const pieces = Buffer.from('1\r\nx\r\n'.repeat(CAP));
+  const pieces = Buffer.from('1\r\nx\r\n'.repeat(CAP + 1));
   const server = await serve(t, (_req, res) => {
     res.socket?.write('HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n');
     res.socket?.write(pieces);
@@ -711,13 +713,23 @@ test('a reply in very many pieces is refused soon, and memory stays low', async 
   const script = `
     import { announceHttp } from ${JSON.stringify(new URL('../src/tracker/http-tracker.js', import.meta.url).href)};
     const opts = { infoHash: Buffer.alloc(20, 1), peerId: Buffer.alloc(20, 2), port: 6881, byCaller: true };
-    const error = await announceHttp(process.argv[1], opts).catch((error) => error.cause?.message);
+    const error = await announceHttp(process.argv[1], opts).catch((error) => \`\${error.message} \${error.cause?.message}\`);
     console.log(JSON.stringify({ error, maxRssKb: process.resourceUsage().maxRSS }));
   `;
   const { results, failure } = await runSource(script, [server.url]);
   assert.equal(failure, null);
-  assert.match(results[0].error, /too many pieces/);
+  // Node 26.15 and newer join the small pieces that arrive together, so there the size is what counts.
+  assert.match(results[0].error, /too many pieces|exceeded 2097152 byte cap/);
   assert.ok(results[0].maxRssKb < 200_000, `${results[0].maxRssKb} KB`);
+});
+
+test('a body is read in up to 20,000 pieces, however Node hands them over', async () => {
+  const read = (/** @type {number} */ count) => {
+    const response = Object.assign(Readable.from(Array(count).fill(Buffer.from('x'))), { headers: {} });
+    return readBody(/** @type {any} */ (response), { limit: CAP, signal: AbortSignal.timeout(30_000) });
+  };
+  assert.equal((await read(20_000)).length, 20_000);
+  await assert.rejects(read(20_001), /too many pieces/);
 });
 
 test('a reply in 10,000 pieces is read', async (t) => {

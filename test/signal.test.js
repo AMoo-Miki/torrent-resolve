@@ -353,7 +353,7 @@ test('while a .torrent is fetched, no timer of ours keeps the program alive', as
   assert.equal(outcome.state, 'resolved');
 });
 
-test('a .torrent fetch that is cancelled, times out or is refused closes the connection', async (t) => {
+test('a .torrent fetch that ends early closes the connection, and one is redirected only to https:', async (t) => {
   const { cert, key } = makeCertificate('localhost');
   const folder = mkdtempSync(join(tmpdir(), 'torrent-resolve-'));
   const before = process.env.NODE_EXTRA_CA_CERTS;
@@ -372,5 +372,7 @@ test('a .torrent fetch that is cancelled, times out or is refused closes the con
     timedOutBeforeHeaders: { error: 'TorrentResolveError TimeoutError', closed: true },
     timedOutInTheBody: { error: 'TimeoutError', closed: true },
     refused: { error: 'TorrentResolveError', closed: true },
+    redirectedToHttps: { ended: 'moved.iso', asked: ['/a.torrent', '/b.torrent'] },
+    redirectedToHttp: { ended: 'redirected to http:, and only https: is followed', asked: ['/a.torrent'] },
   });
 });

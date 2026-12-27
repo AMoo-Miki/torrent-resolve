@@ -2,8 +2,11 @@
  * Runs one case that holds much memory or many connections, or counts what an attempt leaves behind,
  * and prints what happened. Run as its own process, so that nothing else is in what it counts.
  */
+import { spawn } from 'node:child_process';
 import { EventEmitter, getEventListeners } from 'node:events';
 import net from 'node:net';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { fetchMetadataFromPeer } from '../../src/metadata-exchange.js';
 import { countingSlot, PEER_ID } from './peer-attempt.js';
 import {
@@ -96,8 +99,11 @@ function endings() {
     'no size': { behaviour: greeting(extendedHandshake({ size: null })) },
     'wrong metadata': { behaviour: { metadata }, options: { infoHash: 'c'.repeat(40) } },
     'refused three times': { behaviour: holding((piece, peer) => piece === 1 && peer.send(refusal(piece))) },
-    'peer closes': { behaviour: holding((_piece, peer) => setTimeout(() => peer.socket.end(), 50)) },
-    'peer resets': { behaviour: holding((_piece, peer) => setTimeout(() => peer.socket.resetAndDestroy(), 50)) },
+    // For one piece only: a second timer could still be waiting when the first has ended the connection.
+    'peer closes': { behaviour: holding((piece, peer) => piece === 1 && setTimeout(() => peer.socket.end(), 50)) },
+    'peer resets': {
+      behaviour: holding((piece, peer) => piece === 1 && setTimeout(() => peer.socket.resetAndDestroy(), 50)),
+    },
     timeout: { behaviour: holding(), options: { timeoutMs: 300 } },
     'abort while holding a piece': { behaviour: holding(), act: afterSomePieces },
     'abort while waiting to ask again': {
@@ -199,14 +205,49 @@ function silentAfterSize(peer) {
 }
 
 const cases = {
-  announced: async () => {
+  announced: async (count) => {
     const peer = await startPeer({ greet: announceLargest, onRequest: () => {} });
-    const before = process.memoryUsage().arrayBuffers;
-    const running = Array.from({ length: 20 }, () => start(peer));
-    await until(() => peer.seen.requests.length === 20 * 16);
-    const result = { held: await heldBytes(), grown: process.memoryUsage().arrayBuffers - before };
+    const before = process.memoryUsage();
+    const running = Array.from({ length: Number(count) }, () => start(peer));
+    await until(() => peer.seen.requests.length === running.length * 16);
+    const after = process.memoryUsage();
+    const result = {
+      held: await heldBytes(),
+      grown: after.arrayBuffers - before.arrayBuffers,
+      processGrown: after.rss - before.rss,
+    };
     for (const one of running) one.controller.abort();
     await peer.close();
+    return result;
+  },
+  // 100 peers of 10 MB that each send all of it but the last piece, 1 GB in all. They are in another
+  // process, so that the memory measured is that of the attempts alone.
+  sent: async () => {
+    const farm = spawn(process.execPath, [fileURLToPath(new URL('peer-farm.js', import.meta.url)), '100'], {
+      stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    const lines = createInterface({ input: farm.stdout });
+    let tookAll = 0;
+    const listening = new Promise((resolve) => {
+      lines.on('line', (line) => {
+        if (line.startsWith('{')) resolve(JSON.parse(line));
+        else tookAll += 1;
+      });
+    });
+    const { infoHash, ports } = await listening;
+    const { countHeldBytes } = await import('../../src/held-pieces.js');
+    const before = process.memoryUsage().rss;
+    let most = before;
+    let mostHeld = 0;
+    const running = ports.map((port) => start({ host: '127.0.0.1', port, infoHash }));
+    await until(() => {
+      most = Math.max(most, process.memoryUsage().rss);
+      mostHeld = Math.max(mostHeld, countHeldBytes());
+      return tookAll + running.filter((one) => one.state === 'rejected').length === running.length;
+    }, 60_000);
+    const result = { mostHeld, processGrown: most - before, tookAll, ended: running.length - tookAll };
+    for (const one of running) one.controller.abort();
+    farm.stdin.end();
     return result;
   },
   eviction: async () => {

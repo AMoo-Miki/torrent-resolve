@@ -52,6 +52,14 @@ test('resolveMagnet resolves a bare xt=-only magnet (no dn, no tr param), given 
   assert.deepEqual(result.trackers, trackers);
 });
 
+test('resolveMagnet finds the peers of a Debian image through the DHT alone', { timeout: 150_000 }, async () => {
+  // No tracker in the link and none passed in.
+  const fixture = magnets[0];
+  const result = await resolveMagnet(`magnet:?xt=urn:btih:${fixture.infoHash}`, { timeoutSeconds: 120 });
+  assert.equal(result.name, fixture.name);
+  assert.deepEqual(result.trackers, []);
+});
+
 test('resolveMagnet reports the dn as untrustedName when nobody has the torrent', { timeout: 30_000 }, async () => {
   const infoHash = randomBytes(20).toString('hex');
   await assert.rejects(resolveMagnet(`magnet:?xt=urn:btih:${infoHash}&dn=a+b`, { timeoutSeconds: 1 }), (err) => {

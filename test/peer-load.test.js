@@ -6,10 +6,21 @@ const run = (...args) => runChild('peer-load-case.js', args, { memoryMb: 256, ti
 
 const MB = 1024 * 1024;
 
-test('nothing is set aside for the 10 MB that each of 20 peers announces', async () => {
-  const { held, grown } = await run('announced');
+test('nothing is set aside for the 10 MB that each of 100 peers announces', async () => {
+  const { held, grown, processGrown } = await run('announced', '100');
   assert.equal(held, 0);
   assert.ok(grown < 8 * MB, `${grown} bytes`);
+  // The peers are in this process too, so this bounds what they and the attempts take together.
+  assert.ok(processGrown < 100 * MB, `${processGrown} bytes`);
+});
+
+test('100 peers that send all but the last piece of 10 MB each do not grow the process by what they send', async () => {
+  const { mostHeld, processGrown, tookAll, ended } = await run('sent');
+  assert.ok(mostHeld <= 64 * MB, `${mostHeld} bytes held`);
+  // 1 GB is sent, and the process was measured to grow by about 150 MB.
+  assert.ok(processGrown < 400 * MB, `${processGrown} bytes`);
+  assert.equal(tookAll + ended, 100);
+  assert.ok(ended >= 90, `${ended} attempts made room`);
 });
 
 test('at most 64 MB are held, and the attempt that has waited longest makes room', async () => {
@@ -60,3 +71,19 @@ for (const [kind, name] of [
     assert.equal(result.name, 'n');
   });
 }
+
+test('a magnet with 20,000 trackers that name 20,000 peers: the limits hold, the timeout is on time, nothing is left', async () => {
+  const result = await runChild('flood-case.js', [], { memoryMb: 256, timeoutMs: 60_000 });
+  assert.equal(result.error, 'TorrentTimeoutError');
+  assert.ok(result.elapsedMs >= 5_990, `${result.elapsedMs} ms`);
+  // What could make it late is work, and that is measured, so that a busy machine does not matter.
+  assert.ok(result.cpuMs < 4_000, `${result.cpuMs} ms of work`);
+  // 100 trackers of the magnet, 50 of them at a time.
+  assert.equal(result.announces, 100);
+  assert.equal(result.mostAsking, 50);
+  // One lookup holds 150, and goes on to other peers as these get nowhere.
+  assert.equal(result.mostOpen, 150);
+  assert.ok(result.peers > 150, `${result.peers} peers`);
+  assert.equal(result.dialedAfterTheEnd, 0);
+  assert.deepEqual(result.left, []);
+});
