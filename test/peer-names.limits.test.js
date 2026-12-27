@@ -506,7 +506,10 @@ test("the setting switched off takes a caller's name that waits for the system o
   await turn();
   t.mock.reset();
   const after = systemNames(t, { held1: ['11.0.0.1'] });
-  await assert.rejects(lookUpTrackerHost('held2.other', { owner: {}, signal: AbortSignal.timeout(100) }));
+  // A timer that keeps the process alive, which that of `AbortSignal.timeout` does not.
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 100);
+  await assert.rejects(lookUpTrackerHost('held2.other', { owner: {}, signal: controller.signal }));
   assert.equal(after.includes('held2'), false);
 });
 
