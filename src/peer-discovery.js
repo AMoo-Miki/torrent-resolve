@@ -7,8 +7,9 @@ const DHT_RELOOKUP_INTERVAL_MS = 15_000;
 
 /**
  * Sources peers for a single infoHash from both the shared warm DHT singleton and (if any
- * trackers were supplied) a per-call tracker client, deduped by "host:port", emitted as
- * `'peer'` events. Also emits `'warning'` for non-fatal tracker issues (bad/unreachable
+ * trackers were supplied) a per-call tracker client, emitted as `'peer'` events: each time a peer
+ * is named, with who named it as the second argument — a tracker's URL, or a DHT node's address.
+ * Also emits `'warning'` for non-fatal tracker issues (bad/unreachable
  * tracker) — callers should log these but never treat them as fatal to the overall attempt.
  */
 export class PeerDiscovery extends EventEmitter {
@@ -32,7 +33,6 @@ export class PeerDiscovery extends EventEmitter {
     this.port = port;
     this.userAgent = userAgent;
 
-    this._seen = new Set();
     /** @type {(() => void)|null} */
     this._stopDhtPeers = null;
     /** @type {NodeJS.Timeout|null} */
@@ -42,7 +42,7 @@ export class PeerDiscovery extends EventEmitter {
   }
 
   start() {
-    this._stopDhtPeers = listenForDhtPeers(this._dht, this.infoHash, (peer) => this._emitPeer(peer));
+    this._stopDhtPeers = listenForDhtPeers(this._dht, this.infoHash, (peer, node) => this._emitPeer(peer, node));
     this._lookupDht();
     this._dhtInterval = setInterval(() => this._lookupDht(), DHT_RELOOKUP_INTERVAL_MS);
     this._dhtInterval.unref?.();
@@ -57,7 +57,9 @@ export class PeerDiscovery extends EventEmitter {
         userAgent: this.userAgent,
       });
       this._tracker.on('warning', (/** @type {Error} */ err) => this.emit('warning', err));
-      this._tracker.on('peer', (/** @type {{host: string, port: number}} */ peer) => this._emitPeer(peer));
+      this._tracker.on('peer', (/** @type {{host: string, port: number}} */ peer, /** @type {string} */ url) =>
+        this._emitPeer(peer, url),
+      );
       this._tracker.start();
     }
   }
@@ -67,15 +69,12 @@ export class PeerDiscovery extends EventEmitter {
     this._dht.lookup(this.infoHash);
   }
 
-  /** @param {{host: string, port: number}} peer */
-  _emitPeer(peer) {
-    // Bracket IPv6 hosts so the key stays unambiguous — plain colon-joining a host that already
-    // contains colons would make it impossible to tell where the address ends and the port
-    // starts.
-    const key = peer.host.includes(':') ? `[${peer.host}]:${peer.port}` : `${peer.host}:${peer.port}`;
-    if (this._seen.has(key)) return;
-    this._seen.add(key);
-    this.emit('peer', { host: peer.host, port: peer.port });
+  /**
+   * @param {{host: string, port: number}} peer
+   * @param {string|undefined} source
+   */
+  _emitPeer(peer, source) {
+    this.emit('peer', { host: peer.host, port: peer.port }, source);
   }
 
   /** Tears down per-call resources (tracker client, DHT listener/interval). Never touches the shared DHT itself. */

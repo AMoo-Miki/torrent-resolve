@@ -1,9 +1,13 @@
 import net from 'node:net';
 import { TorrentResolveError } from './errors.js';
+import { LateList } from './late-list.js';
 
 /**
  * Peer connections are counted over the whole process: every lookup takes a slot here before it
  * dials, so that many lookups at once cannot add up to more connections than the program allows.
+ *
+ * A connection that gets nowhere is late once its time limit has passed. It is left alone until a
+ * peer waits that could have its place at once, and is then ended for that peer.
  */
 
 const DEFAULT_MAX_CONNECTIONS = 1_000;
@@ -26,39 +30,48 @@ let openSlots = 0;
 const slotsPerHost = new Map();
 /** @type {Set<ConnectionShare>} shares with a request waiting, the next in turn first */
 const waitingShares = new Set();
+/** @type {LateList<Connection>} */
+const lateConnections = new LateList(() => giveOutSlots());
+// Set while a connection is being ended, whose place must go to the peer it is ended for.
+let ending = false;
+// Counts the times a connection got further, to tell which of two got somewhere first.
+let advances = 0;
 
-/** @typedef {{ release: () => void }} Slot */
+/**
+ * @typedef {Object} Slot
+ * @property {() => void} release - the connection is gone
+ * @property {(ms: number, end: () => void) => void} lateAfter - from `ms` from now on the connection is
+ *   late, and `end` ends it. A new call replaces the earlier limit. If `ms` is not above 0, the
+ *   connection is late, and has been for that long. `end` must release the slot before it returns
+ * @property {(bytes: number) => void} received - how many bytes of metadata it has by now, in all
+ */
+
+/**
+ * @typedef {(hostKey: string) => boolean} HasRoom whether that host may be connected to now
+ */
 
 /**
  * @typedef {Object} Request
- * @property {string} hostKey
+ * @property {(hasRoom: HasRoom) => ({ hostKey: string }|null)} choose
  * @property {AbortSignal} signal
- * @property {(slot: Slot) => void} resolve
+ * @property {(given: { chosen: any, slot: Slot }) => void} resolve
  * @property {(reason: Error) => void} reject
  */
 
 /**
- * Sets the limits that hold for the whole program.
- * @param {{ maxConnections?: number }} options - `maxConnections` is the most peer connections open
- *   at once: a whole number from 1, 1,000 unless set
- * @returns {void}
+ * @param {unknown} value
+ * @returns {number} the value, if it can be the most connections open at once
  */
-export function configure(options) {
-  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
-    throw new TorrentResolveError('Invalid options: configure expects an object');
-  }
-  const keys = Reflect.ownKeys(options);
-  const unknown = keys.find((key) => key !== 'maxConnections');
-  if (unknown !== undefined) {
-    throw new TorrentResolveError(`Unknown option: ${String(unknown)}`);
-  }
-  if (keys.length === 0) return;
-
-  const value = options.maxConnections;
+export function checkMaxConnections(value) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
     const got = typeof value === 'number' ? value : typeof value;
     throw new TorrentResolveError(`Invalid maxConnections: expected a whole number from 1, got ${got}`);
   }
+  return value;
+}
+
+/** @param {number} value - one that `checkMaxConnections` gave */
+export function setMaxConnections(value) {
   maxConnections = value;
   giveOutSlots();
 }
@@ -86,9 +99,62 @@ class Pace {
   }
 }
 
+/**
+ * One open connection, counted until it is released.
+ * @implements {Slot}
+ */
+class Connection {
+  bytes = 0;
+  /** When it got as far as `bytes`, as a count of the times any connection got further. */
+  advancedAt = 0;
+  #released = false;
+
+  /**
+   * @param {ConnectionShare} share
+   * @param {string} key - what its host is counted under
+   */
+  constructor(share, key) {
+    this.share = share;
+    this.hostKey = key;
+  }
+
+  // Bound, as is each of these, because whoever holds a slot may pass its methods on alone.
+  release = () => {
+    if (this.#released) return;
+    this.#released = true;
+    lateConnections.delete(this);
+    openSlots -= 1;
+    const left = (slotsPerHost.get(this.hostKey) ?? 1) - 1;
+    if (left === 0) slotsPerHost.delete(this.hostKey);
+    else slotsPerHost.set(this.hostKey, left);
+    this.share.closed(this);
+    giveOutSlots();
+  };
+
+  /** @type {Slot['lateAfter']} */
+  lateAfter = (ms, end) => {
+    if (!this.#released) lateConnections.set(this, ms, end);
+  };
+
+  /** @type {Slot['received']} */
+  received = (bytes) => {
+    if (this.#released || !(bytes > this.bytes)) return;
+    this.bytes = bytes;
+    advances += 1;
+    this.advancedAt = advances;
+    // The one it passed may now be ended, if it is late and someone waits.
+    if (this.share.overtakes(this)) giveOutSlots();
+  };
+}
+
 /** One lookup's claim on the slots. */
 class ConnectionShare {
   #held = 0;
+  /** @type {Set<Connection>} those that have received some metadata */
+  #advanced = new Set();
+  // Of those, the one with the most, or the first to get there. It is not ended for being slow.
+  /** @type {Connection|undefined} */
+  #furthest;
   #pace = new Pace();
   /** @type {NodeJS.Timeout|undefined} set only while the pace holds something back */
   #paceTimer;
@@ -101,24 +167,38 @@ class ConnectionShare {
   #watched = new Map();
 
   /**
-   * Waits for a slot to connect to `host`.
-   * @param {string} host
+   * Waits for a slot. What it is for is chosen only once it can be given.
+   * @template {{ hostKey: string }} T
+   * @param {(hasRoom: HasRoom) => (T|null)} choose - called whenever a slot can be given; returns what
+   *   to connect to, on a host that has room, or null if there is nothing for now
    * @param {AbortSignal} signal
-   * @returns {Promise<Slot>}
+   * @returns {Promise<{ chosen: T, slot: Slot }>}
    */
-  take(host, signal) {
+  take(choose, signal) {
     return new Promise((resolve, reject) => {
       if (this.#ended || signal.aborted) {
         reject(new Error('no connection slot: the lookup is over'));
         return;
       }
-      const request = { hostKey: hostKey(host), signal, resolve, reject };
+      const request = { choose, signal, resolve, reject };
       this.#waiting.add(request);
       this.#watch(request);
       waitingShares.add(this);
       this.#keepPaceTimer();
       giveOutSlots();
     });
+  }
+
+  /**
+   * Says that there may be something new to choose. That gives other shares nothing to choose, so they
+   * are not asked: it is called for every peer a stranger names.
+   */
+  look() {
+    do {
+      while (openSlots < maxConnections && this.#waiting.size > 0 && this.grantNext()) {
+        // each turn of the loop gives one slot
+      }
+    } while (this.exchange());
   }
 
   /** Rejects everything still waiting. Slots already given stay taken until released. */
@@ -128,26 +208,103 @@ class ConnectionShare {
   }
 
   /**
-   * Gives a slot to the oldest request whose host has room, if this share may have one now.
+   * Gives a slot to the oldest request that has something to choose, if this share may have one now.
    * @returns {boolean} whether a slot was given
    */
   grantNext() {
-    if (!this.#mayHoldMore() || this.#pace.wait() > 0) return false;
+    if (!this.#mayHoldMore(openSlots) || this.#pace.wait() > 0) return false;
+    return this.#grant(hasRoom);
+  }
+
+  /**
+   * Ends a late connection to give its place to a waiting request. Of those whose end lets one have
+   * a place, the longest late is ended. For when no slot can be given without ending anything.
+   * @returns {boolean} whether a slot was given
+   */
+  exchange() {
+    const late = lateConnections.longestFirst;
+    if (late.length === 0 || this.#waiting.size === 0 || this.#pace.wait() > 0) return false;
+    // Ending one of its own changes neither its count nor the program's, so what is kept for small
+    // lookups does not matter.
+    const ownAllowed = openSlots <= maxConnections && this.#held <= this.#most();
+    const othersAllowed = openSlots <= maxConnections && this.#mayHoldMore(openSlots - 1);
+    if (!ownAllowed && !othersAllowed) return false;
+    // Ending a connection makes room only on a host that is full, so all the others come to the same
+    // question, which is asked once.
+    /** @type {Set<string|undefined>} */
+    const asked = new Set();
+    for (const connection of late) {
+      const allowed = connection.share === this ? ownAllowed : othersAllowed;
+      if (!allowed || connection.share.spares(connection)) continue;
+      const fullHost = hasRoom(connection.hostKey) ? undefined : connection.hostKey;
+      if (asked.has(fullHost)) continue;
+      asked.add(fullHost);
+      const hasRoomWithout = (/** @type {string} */ key) => key === fullHost || hasRoom(key);
+      if (this.#grant(hasRoomWithout, () => end(connection))) return true;
+    }
+    return false;
+  }
+
+  /**
+   * @param {Connection} connection - one that has just received more
+   * @returns {boolean} whether it has passed the one that was furthest ahead
+   */
+  overtakes(connection) {
+    this.#advanced.add(connection);
+    const before = this.#furthest;
+    if (before && connection.bytes <= before.bytes) return false;
+    this.#furthest = connection;
+    return before !== undefined && before !== connection;
+  }
+
+  /** @param {Connection} connection @returns {boolean} whether it must not be ended for being slow */
+  spares(connection) {
+    // With one connection, sparing it would let one slow peer keep all others out.
+    return this.#held > 1 && this.#furthest === connection;
+  }
+
+  /** @param {Connection} connection - one of this share's that has been released */
+  closed(connection) {
+    this.#held -= 1;
+    this.#advanced.delete(connection);
+    if (this.#furthest !== connection) return;
+    this.#furthest = undefined;
+    for (const other of this.#advanced) {
+      const best = this.#furthest;
+      const ahead = !best || other.bytes > best.bytes;
+      if (ahead || (other.bytes === best.bytes && other.advancedAt < best.advancedAt)) this.#furthest = other;
+    }
+  }
+
+  /**
+   * Gives a slot to the oldest request that has something to choose.
+   * @param {HasRoom} room
+   * @param {() => void} [makeRoom] - called once something is chosen, before its slot is opened
+   * @returns {boolean} whether a slot was given
+   */
+  #grant(room, makeRoom) {
     for (const request of this.#waiting) {
-      if ((slotsPerHost.get(request.hostKey) ?? 0) >= MAX_PER_HOST) continue;
+      const chosen = request.choose(room);
+      if (!chosen) continue;
       this.#pace.spend();
       this.#withdraw(request);
-      request.resolve(this.#openSlot(request.hostKey));
+      makeRoom?.();
+      request.resolve({ chosen, slot: this.#openSlot(chosen.hostKey) });
       return true;
     }
     return false;
   }
 
-  #mayHoldMore() {
+  /** The most this share may hold under the present limit. */
+  #most() {
     // No single lookup may hold everything, or the ones started after it would wait for it to end.
-    const most = Math.min(MAX_PER_SHARE, Math.max(1, Math.floor((maxConnections * 3) / 4)));
-    if (this.#held >= most) return false;
-    return this.#held < SMALL_SHARE || openSlots < maxConnections - Math.floor(maxConnections / 4);
+    return Math.min(MAX_PER_SHARE, Math.max(1, Math.floor((maxConnections * 3) / 4)));
+  }
+
+  /** @param {number} open - how many connections the program has */
+  #mayHoldMore(open) {
+    if (this.#held >= this.#most()) return false;
+    return this.#held < SMALL_SHARE || open < maxConnections - Math.floor(maxConnections / 4);
   }
 
   /** Starts or clears the timer that resumes giving slots when the pace allows. */
@@ -173,19 +330,7 @@ class ConnectionShare {
     openSlots += 1;
     this.#held += 1;
     slotsPerHost.set(key, (slotsPerHost.get(key) ?? 0) + 1);
-    let released = false;
-    return {
-      release: () => {
-        if (released) return;
-        released = true;
-        openSlots -= 1;
-        this.#held -= 1;
-        const left = (slotsPerHost.get(key) ?? 1) - 1;
-        if (left === 0) slotsPerHost.delete(key);
-        else slotsPerHost.set(key, left);
-        giveOutSlots();
-      },
-    };
+    return new Connection(this, key);
   }
 
   /** @param {Request} request */
@@ -231,9 +376,37 @@ export function createConnectionShare() {
   return new ConnectionShare();
 }
 
+/** @type {HasRoom} */
+const hasRoom = (key) => (slotsPerHost.get(key) ?? 0) < MAX_PER_HOST;
+
 function giveOutSlots() {
-  while (openSlots < maxConnections && giveOneSlot()) {
-    // each turn of the loop gives one slot
+  if (ending) return;
+  // Every slot that can be given without ending anything goes first.
+  do {
+    while (openSlots < maxConnections && giveOneSlot()) {
+      // each turn of the loop gives one slot
+    }
+  } while (exchangeOne());
+}
+
+/** @returns {boolean} whether a late connection was ended for a waiting request */
+function exchangeOne() {
+  if (lateConnections.longestFirst.length === 0) return false;
+  for (const share of waitingShares) {
+    if (!share.exchange()) continue;
+    if (waitingShares.delete(share)) waitingShares.add(share);
+    return true;
+  }
+  return false;
+}
+
+/** @param {Connection} connection - late, and to be ended for a peer that takes its place */
+function end(connection) {
+  ending = true;
+  try {
+    lateConnections.end(connection);
+  } finally {
+    ending = false;
   }
 }
 
@@ -253,7 +426,7 @@ function giveOneSlot() {
  * @param {string} host
  * @returns {string}
  */
-function hostKey(host) {
+export function hostKey(host) {
   if (!net.isIPv6(host)) return host.toLowerCase();
   const groups = ipv6Groups(host);
   if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
@@ -266,7 +439,7 @@ function hostKey(host) {
  * @param {string} address - a valid IPv6 address
  * @returns {number[]} its eight 16-bit groups
  */
-function ipv6Groups(address) {
+export function ipv6Groups(address) {
   // The URL parser rewrites every spelling into hex groups with at most one "::". It does not
   // take a zone, which names a local interface and not another host.
   const canonical = new URL(`http://[${address.split('%')[0]}]`).hostname.slice(1, -1);
@@ -299,8 +472,9 @@ export function leaveHalfMade(socket, slot) {
 
 /**
  * What is being kept for lookups, so that tests can see that ended ones leave nothing behind.
- * @returns {{ waitingShares: number, hosts: number }}
+ * @returns {{ waitingShares: number, hosts: number, late: number }} `late` counts the connections
+ *   that are late or will be at a set time
  */
 export function countKept() {
-  return { waitingShares: waitingShares.size, hosts: slotsPerHost.size };
+  return { waitingShares: waitingShares.size, hosts: slotsPerHost.size, late: lateConnections.size };
 }

@@ -8,6 +8,7 @@ import { getSharedDht } from './shared-dht.js';
 import { PeerDiscovery } from './peer-discovery.js';
 import { fetchMetadataFromPeer, WrongMetadataError } from './metadata-exchange.js';
 import { createConnectionShare } from './connections.js';
+import { PeerQueue } from './peer-queue.js';
 
 const DEFAULT_TIMEOUT_SECONDS = 600; // 10 minutes
 const PEER_TIMEOUT_MS = 8_000;
@@ -162,38 +163,74 @@ export async function resolveByInfoHash({ infoHash, magnetAnnounce, untrustedNam
   const retryTimers = new Set();
 
   const share = createConnectionShare();
+  const queue = new PeerQueue();
+  let asking = false;
+
+  // One request at a time is open at the share, and the queue chooses its peer only once there is a
+  // slot to give, so that the choice is made among all that are waiting by then.
+  const askForSlot = () => {
+    if (asking) {
+      share.look();
+      return;
+    }
+    if (queue.isEmpty) return;
+    asking = true;
+    share
+      .take((hasRoom) => queue.next(hasRoom), controller.signal)
+      .then(
+        ({ chosen, slot }) => {
+          asking = false;
+          tryPeer(chosen, slot);
+          askForSlot();
+        },
+        // Refused only when the lookup is over.
+        () => {},
+      );
+  };
 
   /**
-   * @param {{host: string, port: number}} peer
-   * @param {number} retryDelayMs - how long to wait before trying this peer again if it fails
+   * @param {import('./peer-queue.js').QueuedPeer} peer
+   * @param {import('./connections.js').Slot} slot - the fetch's to release: a connection it has to
+   *   leave behind still holds it
    */
-  const tryPeer = async (peer, retryDelayMs) => {
+  const tryPeer = async (peer, slot) => {
     try {
-      const slot = await share.take(peer.host, controller.signal);
-      // The slot is the fetch's to release: a connection it has to leave behind still holds it.
-      const buf = await deps.fetchMetadataFromPeer(peer, infoHash, peerId, {
+      const { host, port } = peer;
+      const buf = await deps.fetchMetadataFromPeer({ host, port }, infoHash, peerId, {
         signal: controller.signal,
         timeoutMs: PEER_TIMEOUT_MS,
         slot,
+        failures: peer.failures,
       });
       winResolve(buf);
     } catch (error) {
       // Individual peer/connection failures are never fatal to the overall attempt — only
       // exhausting the timeout budget below is. They are often temporary too: a peer that is
       // out of slots, or that refuses a second connection from the same address while another
-      // resolve is talking to it, can accept one seconds later. Discovery reports each peer
-      // only once, so without a retry here a small swarm that is briefly busy would leave the
-      // rest of the budget idle. A peer that hands over the wrong metadata is the exception: it
-      // would only send it again.
-      if (controller.signal.aborted || error instanceof WrongMetadataError) return;
-      const timer = setTimeout(() => {
-        retryTimers.delete(timer);
-        tryPeer(peer, Math.min(retryDelayMs * 2, PEER_RETRY_MAX_MS));
-      }, retryDelayMs);
-      retryTimers.add(timer);
+      // resolve is talking to it, can accept one seconds later. Nothing may name it again, so
+      // without a retry here a small swarm that is briefly busy would leave the rest of the
+      // budget idle. A peer that hands over the wrong metadata is the exception: it would only
+      // send it again.
+      if (controller.signal.aborted) return;
+      if (error instanceof WrongMetadataError) queue.useless(peer);
+      else retryLater(peer);
     }
   };
-  discovery.on('peer', (peer) => tryPeer(peer, PEER_RETRY_BASE_MS));
+
+  /** @param {import('./peer-queue.js').QueuedPeer} peer */
+  const retryLater = (peer) => {
+    const delayMs = Math.min(PEER_RETRY_BASE_MS * 2 ** (queue.failed(peer) - 1), PEER_RETRY_MAX_MS);
+    const timer = setTimeout(() => {
+      retryTimers.delete(timer);
+      queue.retry(peer);
+      askForSlot();
+    }, delayMs);
+    retryTimers.add(timer);
+  };
+
+  discovery.on('peer', (peer, source) => {
+    if (queue.add(peer, source)) askForSlot();
+  });
   // Tracker warnings (bad/unreachable tracker) are informational only — never abort the attempt.
   discovery.on('warning', () => {});
 

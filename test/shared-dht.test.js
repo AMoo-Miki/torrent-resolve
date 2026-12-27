@@ -5,9 +5,11 @@ import { mkdtemp, mkdir, readFile, readdir, writeFile, rm } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { getSharedDht, shutdownSharedDht } from '../src/shared-dht.js';
-import { configure, createConnectionShare, leaveHalfMade } from '../src/connections.js';
+import { configure } from '../src/configure.js';
+import { createConnectionShare, leaveHalfMade } from '../src/connections.js';
 import { FakeSocket, settle, watch } from './helpers/fake-socket.js';
 import { keepOffTheNetwork, stubNode, until } from './helpers/dht-stub.js';
+import { takeHost } from './helpers/take-host.js';
 
 keepOffTheNetwork();
 
@@ -218,8 +220,8 @@ for (const [when, openDht] of [
       await settle();
       next?.value?.release?.();
     });
-    leaveHalfMade(socket, await share.take('192.0.2.1', signal));
-    next = watch(share.take('192.0.2.2', signal));
+    leaveHalfMade(socket, await takeHost(share, '192.0.2.1', signal));
+    next = watch(takeHost(share, '192.0.2.2', signal));
 
     await shutdownSharedDht();
     assert.equal(socket.destroyCount, 0);

@@ -337,7 +337,10 @@ test('30 lookups share one listener for peers, and each gets only its own', asyn
       port: 6881,
     });
     const ports = [];
-    discovery.on('peer', (peer) => ports.push(peer.port));
+    discovery.on('peer', (peer, source) => {
+      assert.equal(source, '127.0.0.1', 'the node that gave the peer');
+      ports.push(peer.port);
+    });
     discovery.start();
     return { discovery, ports };
   });

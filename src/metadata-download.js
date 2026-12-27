@@ -45,6 +45,8 @@ export class MetadataDownload {
   #infoHash;
   #send;
   #onProgress;
+  #onSize;
+  #onPiece;
   #onComplete;
   #onFailure;
   #held;
@@ -54,6 +56,7 @@ export class MetadataDownload {
   #pieceCount = 0;
   #nextPiece = 0;
   #received = 0;
+  #receivedBytes = 0;
   /** @type {Map<unknown, Request>} by piece */
   #open = new Map();
   #messagesSinceProgress = 0;
@@ -64,13 +67,18 @@ export class MetadataDownload {
    * @param {string} opts.infoHash - 40 hex characters
    * @param {(message: Buffer) => void} opts.send
    * @param {() => void} opts.onProgress - the peer has moved the download forward
+   * @param {(size: number) => void} opts.onSize - the size of the metadata is known
+   * @param {(bytes: number) => void} opts.onPiece - a piece has arrived, though not the last one, and
+   *   this many bytes are there in all
    * @param {(metadata: Buffer) => void} opts.onComplete - all pieces are there, not yet verified
    * @param {(reason: Error) => void} opts.onFailure - this peer will not get us the metadata
    */
-  constructor({ infoHash, send, onProgress, onComplete, onFailure }) {
+  constructor({ infoHash, send, onProgress, onSize, onPiece, onComplete, onFailure }) {
     this.#infoHash = infoHash;
     this.#send = send;
     this.#onProgress = onProgress;
+    this.#onSize = onSize;
+    this.#onPiece = onPiece;
     this.#onComplete = onComplete;
     this.#onFailure = onFailure;
     this.#held = new HeldPieces(() => onFailure(new Error('dropped to make room for the pieces of other peers')));
@@ -146,7 +154,9 @@ export class MetadataDownload {
     this.#size = size;
     this.#pieceCount = Math.ceil(size / PIECE_LENGTH);
     this.#progress();
-    this.#askForMore();
+    this.#onSize(size);
+    // Being told can end the download.
+    if (!this.#ended) this.#askForMore();
   }
 
   #askForMore() {
@@ -187,11 +197,23 @@ export class MetadataDownload {
     const isLast = piece === this.#pieceCount - 1;
     if (data.length !== (isLast ? this.#size - piece * PIECE_LENGTH : PIECE_LENGTH)) return;
     this.#held.keep(piece, data);
+    // Making room for it drops the pieces of another peer, and what follows from that can end this
+    // download, whose new piece is then kept by nothing that would give it up.
+    if (this.#ended) {
+      this.#held.release();
+      return;
+    }
     this.#open.delete(piece);
     this.#received += 1;
+    this.#receivedBytes += data.length;
     this.#progress();
-    if (this.#received === this.#pieceCount) this.#onComplete(this.#held.join());
-    else this.#askForMore();
+    if (this.#received === this.#pieceCount) {
+      this.#onComplete(this.#held.join());
+      return;
+    }
+    this.#onPiece(this.#receivedBytes);
+    // Being told can end the download.
+    if (!this.#ended) this.#askForMore();
   }
 
   /**

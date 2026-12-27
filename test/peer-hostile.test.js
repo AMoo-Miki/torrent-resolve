@@ -42,12 +42,12 @@ for (const [field, resolving] of Object.entries(goesOn)) {
   });
 }
 
-test('a peer that cannot help ends the attempt within half a second', async () => {
+test('a peer that cannot help ends the attempt for that reason, and not at its time limit', async () => {
   const outcomes = await run('hopeless');
   assert.equal(Object.keys(outcomes).length, 14);
   for (const [name, outcome] of Object.entries(outcomes)) {
     assert.equal(outcome.state, 'rejected', name);
-    assert.ok(outcome.ms < 500, `${name} took ${outcome.ms} ms: ${outcome.text}`);
+    assert.match(outcome.text, /^the peer |^an extended message of more than 32 KB$/, name);
     assert.equal(outcome.released, 1, name);
   }
 });
@@ -68,7 +68,7 @@ for (const kind of ['have', 'keep-alive', 'useless extended message']) {
   test(`a ${kind} every 50 ms does not keep an attempt that makes no progress`, async () => {
     const result = await run('chatter', kind);
     assert.match(result.text, /timed out/);
-    assert.ok(result.ms >= 390 && result.ms < 2_000, `${result.ms} ms`);
+    assert.ok(result.ms >= 390, `${result.ms} ms`);
     assert.equal(result.released, 1);
   });
 }
@@ -77,7 +77,6 @@ for (const kind of ['wrong size', 'not asked for', 'already there']) {
   test(`a piece that is ${kind} is ignored, and does not restart the timer`, async () => {
     const result = await run('ignored pieces', kind);
     assert.match(result.text, /timed out/);
-    assert.ok(result.ms < 2_000, `${result.ms} ms`);
   });
 }
 

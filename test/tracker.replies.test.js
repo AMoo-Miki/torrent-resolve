@@ -184,8 +184,8 @@ test('only the usable entries of a list are taken, in order', async () => {
   ];
   const usable = [
     { host: '10.0.0.1', port: 1 },
-    { host: LONGEST_ADDRESS, port: 65_535 },
-    { host: '2001:db8::1', port: 2 },
+    { host: '0:0:0:0:0:ffff:ffff:ffff', port: 65_535 },
+    { host: '2001:db8:0:0:0:0:0:1', port: 2 },
   ];
   assert.deepEqual((await announce({ peers: list })).peers, usable);
   assert.deepEqual((await announce({ peers6: list })).peers, usable);

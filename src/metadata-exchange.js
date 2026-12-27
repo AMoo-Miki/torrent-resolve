@@ -5,6 +5,16 @@ import { MetadataDownload } from './metadata-download.js';
 import { handshakeMessage, PeerReader } from './peer-wire.js';
 
 const DEFAULT_PEER_TIMEOUT_MS = 8_000;
+// A connection that passes one of these limits is late, and may be ended if another peer waits for
+// its place. Each step still has its own timeout, but a peer can take every step just in time.
+const SIZE_LIMIT_MS = 3_000;
+const DOWNLOAD_LIMIT_MS = 30_000;
+// A download earns time by what has arrived, never by the size the peer claims. One that keeps up
+// this rate is never late.
+const LEAST_BYTES_PER_SECOND = 32 * 1024;
+// The limits double with each failure, so that a good peer that is always a little late gets through
+// in the end, also while others flood the lookup.
+const MOST_PATIENCE = 4;
 
 /** A peer handed over metadata that is not what the infohash stands for. */
 export class WrongMetadataError extends Error {
@@ -24,6 +34,9 @@ export class WrongMetadataError extends Error {
  * a socket that is still connecting is handed to leaveHalfMade(), because closing it can block the
  * whole program.
  *
+ * It also tells the slot by when the peer should have got somewhere, and the slot may end an attempt
+ * that is late.
+ *
  * @param {{host: string, port: number}} peerAddr
  * @param {string} infoHash - lowercase 40-char hex
  * @param {Buffer} peerId - 20 bytes
@@ -32,10 +45,12 @@ export class WrongMetadataError extends Error {
  * @param {AbortSignal} [opts.signal] - external cancellation (e.g. another peer already won)
  * @param {import('./connections.js').Slot} [opts.slot] - released when the connection is gone
  * @param {NodeJS.Platform} [opts.platform] - for tests
+ * @param {number} [opts.failures] - how many tries of this peer have failed in a row
  * @returns {Promise<Buffer>}
  */
 export function fetchMetadataFromPeer(peerAddr, infoHash, peerId, opts = {}) {
-  const { timeoutMs = DEFAULT_PEER_TIMEOUT_MS, signal, slot, platform = process.platform } = opts;
+  const { timeoutMs = DEFAULT_PEER_TIMEOUT_MS, signal, slot, platform = process.platform, failures = 0 } = opts;
+  const patience = Math.min(2 ** failures, MOST_PATIENCE);
 
   /** @type {Promise<Buffer>} */
   return new Promise((resolve, reject) => {
@@ -44,6 +59,7 @@ export function fetchMetadataFromPeer(peerAddr, infoHash, peerId, opts = {}) {
     let socket = null;
     /** @type {NodeJS.Timeout|undefined} */
     let timer;
+    let sizeKnownAt = 0;
 
     const cleanup = () => {
       signal?.removeEventListener('abort', onAbort);
@@ -88,10 +104,28 @@ export function fetchMetadataFromPeer(peerAddr, infoHash, peerId, opts = {}) {
       timer = setTimeout(timedOut, timeoutMs);
     };
 
+    const endedAsSlow = () => fail(new Error(`${peerAddr.host}:${peerAddr.port} was ended for being slow`));
+
+    /** @param {number} bytes - how much of the metadata has arrived */
+    const limitDownload = (bytes) => {
+      const allowed = patience * (DOWNLOAD_LIMIT_MS + (bytes * 1_000) / LEAST_BYTES_PER_SECOND);
+      slot?.lateAfter(sizeKnownAt + allowed - performance.now(), endedAsSlow);
+    };
+
     const download = new MetadataDownload({
       infoHash,
       send: (message) => socket?.write(message),
       onProgress: restartTimer,
+      onSize: () => {
+        sizeKnownAt = performance.now();
+        limitDownload(0);
+      },
+      onPiece: (bytes) => {
+        // In this order: the limit of a piece handled after it has passed can end the attempt, and by
+        // then the slot must know how far this one is.
+        slot?.received(bytes);
+        limitDownload(bytes);
+      },
       onComplete: verify,
       onFailure: fail,
     });
@@ -149,6 +183,7 @@ export function fetchMetadataFromPeer(peerAddr, infoHash, peerId, opts = {}) {
           guarded((/** @type {Buffer} */ chunk) => reader.read(chunk)),
         );
         connected.write(handshakeMessage(infoHash, peerId));
+        slot?.lateAfter(patience * SIZE_LIMIT_MS, endedAsSlow);
       }),
     );
   });

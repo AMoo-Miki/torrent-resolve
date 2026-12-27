@@ -1,9 +1,11 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { configure, createConnectionShare, leaveHalfMade, countKept } from '../src/connections.js';
+import { configure } from '../src/configure.js';
+import { createConnectionShare, hostKey, leaveHalfMade, countKept } from '../src/connections.js';
 import { TorrentResolveError } from '../src/errors.js';
 import { FakeSocket, settle, watch } from './helpers/fake-socket.js';
 import { mockClock } from './helpers/mock-clock.js';
+import { takeHost } from './helpers/take-host.js';
 
 /** @type {Array<ReturnType<typeof createConnectionShare>>} */
 let shares = [];
@@ -27,7 +29,7 @@ function newShare() {
 }
 
 function take(share, host, signal = new AbortController().signal) {
-  const seen = watch(share.take(host, signal));
+  const seen = watch(takeHost(share, host, signal));
   takes.push(seen);
   return seen;
 }
@@ -600,5 +602,78 @@ test('after many lookups have ended and their slots are released, nothing is kep
   }
   for (const socket of halfMade.splice(0)) socket.emit('close');
   await settle();
-  assert.deepEqual(countKept(), { waitingShares: 0, hosts: 0 });
+  assert.deepEqual(countKept(), { waitingShares: 0, hosts: 0, late: 0 });
+});
+
+test('choose is asked only when a slot can be given, and its choice comes with the slot', async () => {
+  configure({ maxConnections: 1 });
+  const holder = take(newShare(), 'hold');
+  await settle();
+  let asked = 0;
+  const chosen = { hostKey: 'mine', more: 1 };
+  const seen = watch(
+    newShare().take(() => {
+      asked += 1;
+      return chosen;
+    }, new AbortController().signal),
+  );
+  takes.push(seen);
+  await settle();
+  assert.equal(asked, 0);
+  holder.value.release();
+  await settle();
+  assert.equal(asked, 1);
+  assert.equal(seen.value.chosen, chosen);
+  seen.value.slot.release();
+});
+
+test('a request with nothing to choose waits until look, and others pass it', async () => {
+  const share = newShare();
+  let ready = null;
+  const seen = watch(share.take(() => ready, new AbortController().signal));
+  const other = take(newShare(), 'other');
+  await settle();
+  assert.equal(seen.state, 'waiting');
+  assert.equal(other.state, 'resolved');
+  ready = { hostKey: 'late' };
+  await settle();
+  assert.equal(seen.state, 'waiting');
+  share.look();
+  await settle();
+  assert.equal(seen.state, 'resolved');
+  seen.value.slot.release();
+});
+
+test('choose is told which hosts have room', async () => {
+  const share = newShare();
+  const full = Array.from({ length: 4 }, () => take(share, '192.0.2.1'));
+  await settle();
+  const answers = [];
+  const seen = watch(
+    newShare().take((hasRoom) => {
+      answers.push([hasRoom(hostKey('192.0.2.1')), hasRoom(hostKey('192.0.2.2'))]);
+      return null;
+    }, new AbortController().signal),
+  );
+  await settle();
+  assert.deepEqual(answers, [[false, true]]);
+  assert.equal(resolved(full), 4);
+  assert.equal(seen.state, 'waiting');
+});
+
+test('look after end asks nothing', async () => {
+  const share = newShare();
+  let asked = 0;
+  const seen = watch(
+    share.take(() => {
+      asked += 1;
+      return null;
+    }, new AbortController().signal),
+  );
+  share.end();
+  share.look();
+  await settle();
+  assert.equal(seen.state, 'rejected');
+  assert.equal(asked, 1);
+  assert.deepEqual(countKept(), { waitingShares: 0, hosts: 0, late: 0 });
 });

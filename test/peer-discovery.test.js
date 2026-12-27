@@ -84,3 +84,29 @@ test("a DHT 'peer' event for our own infoHash is emitted", () => {
     discovery.destroy();
   }
 });
+
+test('a peer is emitted each time it is named, with its source', () => {
+  const dht = makeEmittingFakeDht();
+  const infoHash = 'a'.repeat(40);
+  const discovery = new PeerDiscovery({ dht, infoHash, trackers: [], peerId: Buffer.alloc(20), port: 6881 });
+  const emitted = [];
+  discovery.on('peer', (peer, source) => emitted.push([peer, source]));
+  const peer = { host: '1.2.3.4', port: 5678 };
+
+  try {
+    discovery.start();
+    const found = (node) => dht.emit('peer', peer, Buffer.from(infoHash, 'hex'), node);
+    found({ address: '192.0.2.1', port: 1 });
+    found({ address: '192.0.2.1', port: 2 });
+    found({ host: '192.0.2.2', port: 1 });
+    found(null);
+    assert.deepEqual(emitted, [
+      [peer, '192.0.2.1'],
+      [peer, '192.0.2.1'],
+      [peer, '192.0.2.2'],
+      [peer, undefined],
+    ]);
+  } finally {
+    discovery.destroy();
+  }
+});

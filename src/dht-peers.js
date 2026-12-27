@@ -4,11 +4,12 @@
  */
 
 /** @typedef {{ host: string, port: number }} Peer */
-/** @typedef {{ listener: (peer: Peer) => void }} Entry one call to listen, which can be ended */
+/** @typedef {(peer: Peer, node: string|undefined) => void} Listener `node` is the address that gave the peer */
+/** @typedef {{ listener: Listener }} Entry one call to listen, which can be ended */
 /**
  * @typedef {Object} Registry
  * @property {Map<string, Set<Entry>>} byInfoHash
- * @property {(peer: Peer, infoHash: Buffer) => void} onPeer
+ * @property {(peer: Peer, infoHash: Buffer, node?: { address?: string, host?: string }|null) => void} onPeer
  */
 
 /** @type {WeakMap<object, Registry>} */
@@ -22,12 +23,14 @@ function openRegistry(dht) {
   /** @type {Registry['byInfoHash']} */
   const byInfoHash = new Map();
   /** @type {Registry['onPeer']} */
-  const onPeer = (peer, infoHash) => {
+  const onPeer = (peer, infoHash, node) => {
+    // A node that answered has an `address`, and one that was added by hand a `host`.
+    const address = node?.address ?? node?.host;
     const entries = byInfoHash.get(infoHash.toString('hex'));
     if (!entries) return;
     // A copy, so that a listener may end or begin one. One that has been ended is not called.
     for (const entry of [...entries]) {
-      if (entries.has(entry)) entry.listener(peer);
+      if (entries.has(entry)) entry.listener(peer, address);
     }
   };
   const registry = { byInfoHash, onPeer };
@@ -39,7 +42,7 @@ function openRegistry(dht) {
 /**
  * @param {any} dht
  * @param {string} infoHash 40 lowercase hex characters
- * @param {(peer: Peer) => void} listener called for each `peer` event of the DHT for this infohash
+ * @param {Listener} listener called for each `peer` event of the DHT for this infohash
  * @returns {() => void} ends it
  */
 export function listenForDhtPeers(dht, infoHash, listener) {

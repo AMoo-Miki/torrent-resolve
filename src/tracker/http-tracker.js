@@ -1,5 +1,6 @@
 import net from 'node:net';
 import { findKeys, isList, items, readBytes, readInteger, scan } from '../bencode.js';
+import { ipv6Groups } from '../connections.js';
 import { TorrentResolveError } from '../errors.js';
 import { percentEncodeBytes } from './url-encode.js';
 import { decodeCompactPeers4, decodeCompactPeers6, MAX_PEERS_PER_REPLY, startOfRun } from './compact-peers.js';
@@ -285,7 +286,12 @@ function readListedPeer(body, at) {
   // One character for each byte, so that no other bytes can read as an address.
   const host = Buffer.from(address).toString('latin1');
   // A zone names one of this machine's own interfaces, which no tracker can know.
-  return net.isIP(host) && !host.includes('%') ? { host, port } : null;
+  const family = net.isIP(host);
+  if (family === 0 || host.includes('%')) return null;
+  // Written as in a compact list, so that one peer is not taken for two.
+  if (family === 4) return { host, port };
+  const groups = ipv6Groups(host).map((group) => group.toString(16));
+  return { host: groups.join(':'), port };
 }
 
 /**

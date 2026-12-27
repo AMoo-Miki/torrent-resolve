@@ -44,7 +44,7 @@ const MAX_MAGNET_ANNOUNCES = 50;
  * [MIN_REANNOUNCE_INTERVAL_MS, MAX_REANNOUNCE_INTERVAL_MS], defaulting to
  * DEFAULT_REANNOUNCE_INTERVAL_MS when absent) — never a single shared cadence, so a slow or dead
  * tracker only ever delays itself, and a tracker that asked for a long interval isn't hammered
- * at some shorter one anyway. Peers are deduped across trackers.
+ * at some shorter one anyway.
  *
  * A tracker that fails is asked again after a wait that doubles with each failure in a row, or
  * after the longer time it asked for itself. One that says never, or whose URL cannot be announced
@@ -54,8 +54,8 @@ const MAX_MAGNET_ANNOUNCES = 50;
  * are being announced to at once, and an announce that is due waits its turn.
  *
  * Emits:
- *  - `'peer'` — `{host: string, port: number}`, emitted as each tracker's response arrives,
- *    deduped across trackers and across re-announces
+ *  - `'peer'` — `{host: string, port: number}` and the tracker's URL, emitted as each response
+ *    arrives, each time a peer is named
  *  - `'warning'` — `Error`, for one tracker's failure; never fatal to the others
  */
 export class TrackerClient extends EventEmitter {
@@ -102,8 +102,6 @@ export class TrackerClient extends EventEmitter {
     this._controller = new AbortController();
     /** @type {Map<string, NodeJS.Timeout>} one independent reannounce timer per tracker URL */
     this._timers = new Map();
-    /** @type {Set<string>} */
-    this._seenPeers = new Set();
     /** @type {Map<string, number>} how often in a row each tracker has failed */
     this._failures = new Map();
   }
@@ -200,7 +198,7 @@ export class TrackerClient extends EventEmitter {
 
     if (!this._destroyed) {
       for (const peer of result.peers) {
-        this._emitPeer(peer);
+        this._emitPeer(peer, url);
       }
     }
 
@@ -208,17 +206,17 @@ export class TrackerClient extends EventEmitter {
     return clampReannounceIntervalMs(result.interval, this._reannounceClampMs);
   }
 
-  /** @param {{host: string, port: number}} peer */
-  _emitPeer(peer) {
+  /**
+   * @param {{host: string, port: number}} peer
+   * @param {string} url - the tracker that named it
+   */
+  _emitPeer(peer, url) {
     // A tracker response is untrusted input; a decoded entry can claim any host/port at all.
     // Port 0 isn't a connectable port under any circumstance, so it's never worth a wasted
     // connection attempt downstream.
     if (!peer.host || !Number.isInteger(peer.port) || peer.port <= 0 || peer.port > 0xffff) return;
 
-    const key = peer.host.includes(':') ? `[${peer.host}]:${peer.port}` : `${peer.host}:${peer.port}`;
-    if (this._seenPeers.has(key)) return;
-    this._seenPeers.add(key);
-    this.emit('peer', peer);
+    this.emit('peer', peer, url);
   }
 
   /** Aborts any in-flight announces, stops every per-tracker reannounce timer, and drops all

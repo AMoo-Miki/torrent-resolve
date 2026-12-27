@@ -84,7 +84,7 @@ test('peers6 decode correctly in list-of-dicts form', async () => {
   });
   try {
     const result = await announceHttp(stub.url, baseOpts());
-    assert.deepEqual(result.peers, [{ host: '::1', port: 6881 }]);
+    assert.deepEqual(result.peers, [{ host: '0:0:0:0:0:0:0:1', port: 6881 }]);
   } finally {
     await stub.close();
   }

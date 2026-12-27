@@ -44,7 +44,7 @@ test('one failing tracker does not prevent peers from a working one', async () =
   }
 });
 
-test('peers are deduped across trackers', async () => {
+test('each tracker that names a peer is passed on as its source', async () => {
   const samePeer = Buffer.from([7, 7, 7, 7, 0x1a, 0xe1]);
   const trackerA = await startUdpTrackerStub({
     onConnect: (req, respond) => respond(buildConnectResponse(req.transactionId, 1n)),
@@ -61,14 +61,14 @@ test('peers are deduped across trackers', async () => {
     port: 6881,
   });
   const peers = [];
-  client.on('peer', (p) => peers.push(p));
+  client.on('peer', (peer, source) => peers.push({ ...peer, source }));
   try {
     client.start();
-    await once(client, 'peer');
-    // Both trackers announce the same peer; give the second announce a chance to (wrongly)
-    // re-emit it before asserting dedup held across the whole round.
-    await new Promise((r) => setTimeout(r, 150));
-    assert.deepEqual(peers, [{ host: '7.7.7.7', port: 6881 }]);
+    while (peers.length < 2) await once(client, 'peer');
+    assert.deepEqual(
+      peers.sort((a, b) => a.source.localeCompare(b.source)),
+      [trackerA.url, trackerB.url].sort().map((source) => ({ host: '7.7.7.7', port: 6881, source })),
+    );
   } finally {
     client.destroy();
     await trackerA.close();

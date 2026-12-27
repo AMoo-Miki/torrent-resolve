@@ -10,6 +10,8 @@ export function countingSlot() {
     release() {
       slot.released += 1;
     },
+    lateAfter() {},
+    received() {},
   };
   return slot;
 }

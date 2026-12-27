@@ -139,8 +139,8 @@ const cases = {
   hopeless: async () => {
     const outcomes = {};
     for (const [name, behaviour] of Object.entries(hopeless)) {
-      const { state, message: text, ms, released } = await attemptAt(behaviour, { timeoutMs: 3_000 });
-      outcomes[name] = { state, text, ms, released };
+      const { state, message: text, released } = await attemptAt(behaviour, { timeoutMs: 3_000 });
+      outcomes[name] = { state, text, released };
     }
     return outcomes;
   },
@@ -196,7 +196,7 @@ const cases = {
       },
       { timeoutMs: 400, giveUpMs: 3_000 },
     );
-    return { text: outcome.message, ms: outcome.ms };
+    return { text: outcome.message };
   },
   'not a torrent': async (kind) => {
     const { resolveByInfoHash } = await import('../../src/resolve-magnet.js');

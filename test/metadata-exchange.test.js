@@ -4,8 +4,10 @@ import net from 'node:net';
 import Protocol from 'bittorrent-protocol';
 import utMetadata from 'ut_metadata';
 import { fetchMetadataFromPeer } from '../src/metadata-exchange.js';
-import { configure, createConnectionShare } from '../src/connections.js';
+import { configure } from '../src/configure.js';
+import { createConnectionShare } from '../src/connections.js';
 import { FakeSocket, settle, watch } from './helpers/fake-socket.js';
+import { takeHost } from './helpers/take-host.js';
 
 const INFO_HASH = 'a'.repeat(40);
 const PEER_ID = Buffer.alloc(20, 1);
@@ -53,6 +55,8 @@ function countingSlot() {
     release() {
       slot.released += 1;
     },
+    lateAfter() {},
+    received() {},
   };
   return slot;
 }
@@ -184,8 +188,8 @@ test('on win32, a real socket left while connecting is destroyed once it connect
     configure({ maxConnections: 1 });
     const share = createConnectionShare();
     const signal = new AbortController().signal;
-    const slot = await share.take('127.0.0.1', signal);
-    const next = watch(share.take('127.0.0.1', signal));
+    const slot = await takeHost(share, '127.0.0.1', signal);
+    const next = watch(takeHost(share, '127.0.0.1', signal));
     const controller = new AbortController();
     const rejected = assert.rejects(
       fetchMetadataFromPeer({ host: '127.0.0.1', port: peer.port }, INFO_HASH, PEER_ID, {
