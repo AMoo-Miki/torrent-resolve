@@ -6,6 +6,7 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import { TorrentResolveError } from '../errors.js';
+import { isPublicAddress } from '../public-address.js';
 
 const WAIT_MS = 5_000;
 const ANSWER_KEPT_MS = 5 * 60_000;
@@ -21,13 +22,15 @@ const MAX_RUNNING_PER_OWNER = 2;
 // names in magnets cannot hold up those of the callers' own trackers.
 const MAX_REST_RUNNING = 2;
 const MAX_REST_RUNNING_PER_OWNER = 1;
-// The most addresses of one name that are kept: a stranger's name may have thousands.
+// The most addresses of one name that are kept, of the public ones and of the others: a stranger's name
+// may have thousands.
 const MAX_ADDRESSES = 10;
 
 /** @typedef {{address: string, family: number}} Address */
 /**
- * The address to use where only one can be, and the addresses to try where several can.
- * @typedef {Address & {all: Address[]}} Answer
+ * The address to use where only one can be, and the addresses to try where several can. `lostPublic`
+ * says that the name has more public addresses than these.
+ * @typedef {Address & {all: Address[], lostPublic: boolean}} Answer
  */
 /** @typedef {{answer: Answer, error?: undefined} | {answer?: undefined, error: TorrentResolveError}} Outcome */
 /** @typedef {{owner: object, startClock: () => void, settle: (outcome: Outcome) => void}} Caller */
@@ -40,6 +43,33 @@ const MAX_ADDRESSES = 10;
 
 /** Thrown when a lookup takes too long, whether it is still going on or has failed since. */
 export class SlowLookupError extends TorrentResolveError {}
+
+/**
+ * @param {Address[]} addresses
+ * @returns {Address[]} the first of them, with the first IPv4 one among them
+ */
+function cut(addresses) {
+  const kept = addresses.slice(0, MAX_ADDRESSES);
+  const ipv4 = addresses.find(({ family }) => family === 4);
+  if (ipv4 && !kept.includes(ipv4)) kept[MAX_ADDRESSES - 1] = ipv4;
+  return kept;
+}
+
+/**
+ * Which addresses of a name to keep: some of the public ones, and some of the others.
+ * @param {Address[]} found
+ * @returns {{all: Address[], lostPublic: boolean}} `all` is in the order given
+ */
+function addressesToKeep(found) {
+  /** @type {Address[]} */
+  const open = [];
+  /** @type {Address[]} */
+  const others = [];
+  for (const entry of found) (isPublicAddress(entry.address) ? open : others).push(entry);
+  const kept = new Set([...cut(open), ...cut(others)]);
+  const all = found.filter((entry) => kept.has(entry)).map(({ address, family }) => ({ address, family }));
+  return { all, lostPublic: open.length > MAX_ADDRESSES };
+}
 
 /** The names that wait to be looked up, and whose turn it is. */
 class LookupLine {
@@ -150,7 +180,7 @@ export class TrackerNames {
     if (signal?.aborted) throw new TorrentResolveError('aborted');
     const bare = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
     const family = net.isIP(bare);
-    if (family) return { address: bare, family, all: [{ address: bare, family }] };
+    if (family) return { address: bare, family, all: [{ address: bare, family }], lostPublic: false };
 
     const name = bare.toLowerCase();
     const kept = this._recall(name);
@@ -255,20 +285,17 @@ export class TrackerNames {
    * IPv4 comes first because a UDP tracker's reply does not say which kind of peer addresses it
    * holds. That follows from the address it was reached on, and most trackers mean IPv4.
    * @param {string} name
-   * @returns {Promise<Answer>} `address` is the first IPv4 address, or an IPv6 one if there is no IPv4
-   *   address. `all` holds the first addresses in the order the system gave, with `address` among them.
+   * @returns {Promise<Answer>} `all` is in the order the system gave, and `address` is the first IPv4 one
+   *   in it, or else the first
    */
   async _ask(name) {
     const startedAt = performance.now();
     try {
       const found = await this._lookup(name, { all: true });
-      const best = found.find((entry) => entry.family === 4) ?? found[0];
+      const { all, lostPublic } = addressesToKeep(found);
+      const best = all.find((entry) => entry.family === 4) ?? all[0];
       if (!best) throw new Error('the name has no address');
-      const kept = found.slice(0, MAX_ADDRESSES);
-      // The one address that is used where only one can be is always among those to try.
-      if (!kept.includes(best)) kept[MAX_ADDRESSES - 1] = best;
-      const all = kept.map(({ address, family }) => ({ address, family }));
-      return { address: best.address, family: best.family, all };
+      return { ...best, all, lostPublic };
     } catch (cause) {
       const slow = performance.now() - startedAt > SLOW_FAILURE_MS;
       const Failure = slow ? SlowLookupError : TorrentResolveError;

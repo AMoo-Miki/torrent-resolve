@@ -81,7 +81,9 @@ async function createDht({ dhtCacheFile, dhtBootstrapNodes } = {}) {
       for (const node of cachedNodes) dht.addNode(node);
     }
     if (dhtBootstrapNodes) {
-      for (const node of dhtBootstrapNodes) dht.addNode(node);
+      for (const node of dhtBootstrapNodes) {
+        if (isAddress(withNumericPort(node))) dht.addNode(node);
+      }
     }
   } catch (err) {
     // Whatever this function opens, it closes — including on its own failure path. Without
@@ -113,6 +115,15 @@ async function readCacheFile(path) {
     // A corrupt/unreadable cache file should never break resolution — just skip it.
     return [];
   }
+}
+
+/**
+ * A port of a bootstrap node may be written as a string of digits.
+ * @param {any} entry
+ */
+function withNumericPort(entry) {
+  const { host, port } = entry ?? {};
+  return { host, port: typeof port === 'string' && /^\d+$/.test(port) ? Number(port) : port };
 }
 
 /** @param {any} entry */

@@ -1,4 +1,4 @@
-/** How many of a magnet's trackers are asked at once. Every tracker is a stub on 127.0.0.1. */
+/** How many of a magnet's trackers are asked at once. Every tracker is a stub on 127.0.0.1, at a public address. */
 import assert from 'node:assert/strict';
 import dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
@@ -7,6 +7,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { TrackerClient } from '../src/tracker/index.js';
 import { PeerDiscovery } from '../src/peer-discovery.js';
 import { startHttpTrackerStub, sendBencoded } from './helpers/http-tracker-stub.js';
+import { standForPublicHttp } from './helpers/public-http.js';
+import { PUBLIC } from './helpers/public-udp.js';
+
+// A magnet's trackers have to be at public addresses.
+standForPublicHttp();
 
 const INFO_HASH = '08ada5a7a6183aae1e09d831df6748d566095a10';
 const PEER_ID = Buffer.from('-qB5230-000000000001', 'ascii');
@@ -46,7 +51,7 @@ async function startTrackers(t) {
     asked,
     open,
     /** @param {string} name */
-    url: (name) => `${stub.url}?t=${name}`,
+    url: (name) => `${stub.url.replace('127.0.0.1', PUBLIC)}?t=${name}`,
     /** @param {string} name @param {number} [status] */
     answer: (name, status = 200) => {
       const res = /** @type {import('node:http').ServerResponse} */ (open.get(name));

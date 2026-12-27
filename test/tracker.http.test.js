@@ -14,7 +14,7 @@ const INFO_HASH_HIGH_BYTES = (() => {
 const PEER_ID = Buffer.from('-qB5230-000000000001', 'ascii').subarray(0, 20);
 
 function baseOpts(extra = {}) {
-  return { infoHash: INFO_HASH_HIGH_BYTES, peerId: PEER_ID, port: 6881, ...extra };
+  return { infoHash: INFO_HASH_HIGH_BYTES, peerId: PEER_ID, port: 6881, byCaller: true, ...extra };
 }
 
 test('compact peers decode correctly', async () => {
@@ -32,6 +32,7 @@ test('compact peers decode correctly', async () => {
         { host: '10.0.0.5', port: 80 },
       ],
       interval: 1800,
+      local: true,
     });
   } finally {
     await stub.close();

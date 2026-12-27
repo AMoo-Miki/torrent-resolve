@@ -6,6 +6,7 @@ import { percentEncodeBytes } from './url-encode.js';
 import { decodeCompactPeers4, decodeCompactPeers6, MAX_PEERS_PER_REPLY, startOfRun } from './compact-peers.js';
 import { trackerText } from './tracker-text.js';
 import { lookUpTrackerHost, SlowLookupError } from './names.js';
+import { allowedAddresses } from './allowed-addresses.js';
 import { get, readBody, ReplyTooLargeError } from './http-request.js';
 import { readRetryAfter, readRetryIn } from './retry-hints.js';
 
@@ -37,6 +38,8 @@ const MAX_ADDRESS_BYTES = 45;
  *   the tracker sends a non-fatal `warning message` alongside a still-usable peer list
  * @property {object} [owner] - stands for one torrent lookup, for its share of the name lookups
  * @property {boolean} [first] - to have the name looked up ahead of those that are not
+ * @property {boolean} [byCaller] - that the caller named this tracker, so that it may be at a private
+ *   address or the machine's own
  * @property {import('./names.js').TrackerNames} [names] - test-only: looks the name up
  */
 
@@ -46,7 +49,9 @@ const MAX_ADDRESS_BYTES = 45;
  * but the returned peers are still valid.
  * @param {string} announceUrl
  * @param {HttpAnnounceOpts} opts
- * @returns {Promise<{ peers: Array<{host: string, port: number}>, interval: number|null }>}
+ * @returns {Promise<{ peers: Array<{host: string, port: number}>, interval: number|null, local: boolean }>}
+ *   `local` says that every redirect stayed on the URL's host, and that the built-in rules refuse all
+ *   the addresses that the last request was given
  */
 export async function announceHttp(announceUrl, opts) {
   const requestUrl = buildRequestUrl(announceUrl, opts);
@@ -54,7 +59,7 @@ export async function announceHttp(announceUrl, opts) {
 
   const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
-  const body = await askTracker(announceUrl, requestUrl, host, { ...opts, signal });
+  const { body, local } = await askTracker(announceUrl, requestUrl, host, { ...opts, signal });
 
   try {
     scan(body);
@@ -96,20 +101,21 @@ export async function announceHttp(announceUrl, opts) {
     readPeers(body, found.peers6, decodeCompactPeers6),
   );
 
-  return { peers, interval };
+  return { peers, interval, local };
 }
 
 /**
  * @param {string} announceUrl
  * @param {string} requestUrl
- * @param {import('./http-request.js').Found} found the addresses of the tracker's name
+ * @param {Host} host the addresses of the tracker's name
  * @param {HttpAnnounceOpts & {signal: AbortSignal}} opts
- * @returns {Promise<Uint8Array>} the body of a reply with status 200
+ * @returns {Promise<{body: Uint8Array, local: boolean}>} the body of a reply with status 200
  */
-async function askTracker(announceUrl, requestUrl, found, opts) {
+async function askTracker(announceUrl, requestUrl, host, opts) {
   let response;
+  let local;
   try {
-    response = await getFollowing(requestUrl, found, opts);
+    ({ response, local } = await getFollowing(requestUrl, host, opts));
   } catch (cause) {
     const why = opts.signal.aborted ? opts.signal.reason : cause;
     throw new TorrentResolveError(`Failed to reach HTTP tracker ${announceUrl}`, { cause: why });
@@ -120,7 +126,7 @@ async function askTracker(announceUrl, requestUrl, found, opts) {
       const error = new TorrentResolveError(`HTTP tracker ${announceUrl} responded with HTTP ${response.statusCode}`);
       throw Object.assign(error, { retryAfterMs: readRetryAfter(response.headers['retry-after'] ?? null) });
     }
-    return await readReply(response, announceUrl, opts.signal);
+    return { body: await readReply(response, announceUrl, opts.signal), local };
   } finally {
     response.destroy();
   }
@@ -146,19 +152,27 @@ async function readReply(response, announceUrl, signal) {
 }
 
 /**
- * Follows redirects as `fetch` does, looking each new host's name up first.
+ * Follows redirects as `fetch` does, looking each new host's name up first. A redirect to another host
+ * is the tracker's word and not the caller's, and so is every one after it, also back again. While
+ * they stay on the host, what was found for it first holds: whoever runs the tracker may change what
+ * its name stands for, and so choose what is asked of a device in the caller's network.
  * @param {string} requestUrl
- * @param {import('./http-request.js').Found} found
+ * @param {Host} first
  * @param {HttpAnnounceOpts & {signal: AbortSignal}} opts
- * @returns {Promise<import('node:http').IncomingMessage>} the first reply that is not a redirect
+ * @returns {Promise<{response: import('node:http').IncomingMessage, local: boolean}>} the first reply
+ *   that is not a redirect
  */
-async function getFollowing(requestUrl, found, opts) {
+async function getFollowing(requestUrl, first, opts) {
   let url = new URL(requestUrl);
-  let addresses = found;
+  const { hostname } = url;
+  let host = first;
+  let stayed = true;
   for (let redirects = 0; ; redirects += 1) {
-    const response = await get(url, { found: addresses, userAgent: opts.userAgent, signal: opts.signal });
+    const response = await get(url, { found: host.found, userAgent: opts.userAgent, signal: opts.signal });
     const { location } = response.headers;
-    if (!REDIRECT_STATUSES.has(Number(response.statusCode)) || location === undefined) return response;
+    if (!REDIRECT_STATUSES.has(Number(response.statusCode)) || location === undefined) {
+      return { response, local: stayed && host.local };
+    }
 
     response.destroy();
     if (redirects === MAX_REDIRECTS) throw new Error(`more than ${MAX_REDIRECTS} redirects`);
@@ -167,26 +181,51 @@ async function getFollowing(requestUrl, found, opts) {
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
       throw new Error(`redirected to an unsupported protocol: ${url.protocol}`);
     }
-    addresses = await findHost(url.href, opts);
+    stayed &&= url.hostname === hostname;
+    host = stayed ? askRulesAgain(hostname, host) : await findHost(url.href, { ...opts, byCaller: false });
   }
 }
 
 /**
+ * The rules may have been set since the host was found.
+ * @param {string} hostname
+ * @param {Host} host
+ * @returns {Host} with those of its addresses that are still allowed
+ */
+function askRulesAgain(hostname, { found, local }) {
+  if (!found.answer) return { found, local };
+  return { found: { answer: allowedAddresses(hostname, found.answer, local).answer }, local };
+}
+
+/**
+ * What a request to a host may connect to, and whether the built-in rules refuse all of that.
+ * @typedef {{found: import('./http-request.js').Found, local: boolean}} Host
+ */
+
+/**
  * Looks the name up before the request, so that the lookup is rationed and waited for only so long,
- * and the request connects to what was found. A lookup that fails quickly does not stop the announce:
- * it may go through a proxy, which looks names up on a machine that can. One that is slow does.
+ * and the request connects to what was found, less what may not be connected to. A lookup that fails
+ * quickly does not stop the caller's announce: it may go through a proxy, which looks names up on a
+ * machine that can. A stranger's does, since the proxy could know the name as one of its own network.
+ * One that is slow stops either.
  * @param {string} requestUrl
  * @param {HttpAnnounceOpts} opts
- * @returns {Promise<import('./http-request.js').Found>}
+ * @returns {Promise<Host>}
  */
 async function findHost(requestUrl, opts) {
-  if (!URL.canParse(requestUrl)) return {}; // the request says what is wrong with it
+  // The request says what is wrong with such a URL.
+  if (!URL.canParse(requestUrl)) return { found: {}, local: false };
+  const { hostname } = new URL(requestUrl);
+  const byCaller = opts.byCaller === true;
+  let looked;
   try {
-    return { answer: await lookUpTrackerHost(new URL(requestUrl).hostname, opts) };
+    looked = await lookUpTrackerHost(hostname, opts);
   } catch (error) {
-    if (opts.signal?.aborted || error instanceof SlowLookupError) throw error;
-    return { error: /** @type {Error} */ (error) };
+    if (opts.signal?.aborted || error instanceof SlowLookupError || !byCaller) throw error;
+    return { found: { error: /** @type {Error} */ (error) }, local: false };
   }
+  const { answer, local } = allowedAddresses(hostname, looked, byCaller);
+  return { found: { answer }, local };
 }
 
 /**

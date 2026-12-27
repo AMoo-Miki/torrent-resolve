@@ -54,8 +54,9 @@ const MAX_MAGNET_ANNOUNCES = 50;
  * are being announced to at once, and an announce that is due waits its turn.
  *
  * Emits:
- *  - `'peer'` — `{host: string, port: number}` and the tracker's URL, emitted as each response
- *    arrives, each time a peer is named
+ *  - `'peer'` — `{host: string, port: number}`, the tracker's URL, and whether the peer counts as
+ *    named by the caller, emitted as each response arrives, each time a peer is named. It does if the
+ *    tracker is one of the caller's and is itself at an address that the built-in rules refuse
  *  - `'warning'` — `Error`, for one tracker's failure; never fatal to the others
  */
 export class TrackerClient extends EventEmitter {
@@ -180,7 +181,9 @@ export class TrackerClient extends EventEmitter {
       userAgent: this._userAgent,
       signal: this._controller.signal,
       owner: this,
+      // The caller's own trackers are looked up first, and may be at a private address.
       first: !this._magnetTrackers.has(url),
+      byCaller: !this._magnetTrackers.has(url),
       onWarning: (/** @type {Error} */ warning) => {
         if (!this._destroyed) this.emit('warning', warning);
       },
@@ -197,8 +200,10 @@ export class TrackerClient extends EventEmitter {
     }
 
     if (!this._destroyed) {
+      // A caller's tracker may be a public one that anyone runs, whose peers are a stranger's word.
+      const byCaller = opts.byCaller && result.local;
       for (const peer of result.peers) {
-        this._emitPeer(peer, url);
+        this._emitPeer(peer, url, byCaller);
       }
     }
 
@@ -209,14 +214,15 @@ export class TrackerClient extends EventEmitter {
   /**
    * @param {{host: string, port: number}} peer
    * @param {string} url - the tracker that named it
+   * @param {boolean} byCaller
    */
-  _emitPeer(peer, url) {
+  _emitPeer(peer, url, byCaller) {
     // A tracker response is untrusted input; a decoded entry can claim any host/port at all.
     // Port 0 isn't a connectable port under any circumstance, so it's never worth a wasted
     // connection attempt downstream.
     if (!peer.host || !Number.isInteger(peer.port) || peer.port <= 0 || peer.port > 0xffff) return;
 
-    this.emit('peer', peer, url);
+    this.emit('peer', peer, url, byCaller);
   }
 
   /** Aborts any in-flight announces, stops every per-tracker reannounce timer, and drops all

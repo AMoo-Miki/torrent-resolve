@@ -4,6 +4,7 @@ import { TorrentResolveError } from '../errors.js';
 import { decodeCompactPeers4, decodeCompactPeers6 } from './compact-peers.js';
 import { trackerText } from './tracker-text.js';
 import { lookUpTrackerHost } from './names.js';
+import { allowedAddresses } from './allowed-addresses.js';
 
 // BEP 15 specifies retransmitting at 15 * 2^n seconds across up to 8 attempts (15s, 30s, 60s,
 // ..., almost 4 minutes total), tuned for 2008-era networks. That is far too slow for a library
@@ -39,6 +40,8 @@ class TrackerErrorResponse extends Error {}
  * @property {AbortSignal} [signal]
  * @property {object} [owner] - stands for one torrent lookup, for its share of the name lookups
  * @property {boolean} [first] - to have the name looked up ahead of those that are not
+ * @property {boolean} [byCaller] - that the caller named this tracker, so that it may be at a private
+ *   address or the machine's own
  * @property {import('./names.js').TrackerNames} [names] - test-only: looks the name up
  */
 
@@ -58,13 +61,16 @@ class TrackerErrorResponse extends Error {}
  * closes it before returning — no session state, no caching, nothing survives past one call.
  * @param {string} announceUrl
  * @param {UdpAnnounceOpts} opts
- * @returns {Promise<{ peers: Array<{host: string, port: number}>, interval: number|null }>}
+ * @returns {Promise<{ peers: Array<{host: string, port: number}>, interval: number|null, local: boolean }>}
+ *   `local` says that the tracker's name has no address but such as only the caller may name
  */
 export async function announceUdp(announceUrl, opts) {
   const { hostname, port: trackerPort } = parseUdpAnnounceUrl(announceUrl);
   const scheduleMs = opts.retransmitScheduleMs ?? DEFAULT_RETRANSMIT_SCHEDULE_MS;
 
-  const { address, family } = await lookUpTrackerHost(hostname, opts);
+  const found = await lookUpTrackerHost(hostname, opts);
+  const { answer, local } = allowedAddresses(hostname, found, opts.byCaller === true);
+  const { address, family } = answer;
   const peerEntrySize = family === 6 ? 18 : 6;
   const socket = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
 
@@ -72,7 +78,7 @@ export async function announceUdp(announceUrl, opts) {
 
   try {
     const connectionId = await getConnectionId(ctx);
-    return await sendAnnounce(ctx, connectionId, opts);
+    return { ...(await sendAnnounce(ctx, connectionId, opts)), local };
   } catch (err) {
     if (err instanceof TrackerErrorResponse) {
       throw new TorrentResolveError(`UDP tracker ${announceUrl} returned an error: ${err.message}`, { cause: err });

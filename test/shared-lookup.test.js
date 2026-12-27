@@ -2,6 +2,7 @@ import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { resolveByInfoHash } from '../src/resolve-magnet.js';
+import { configure } from '../src/configure.js';
 import { countKept } from '../src/connections.js';
 import { TorrentResolveError, TorrentTimeoutError } from '../src/errors.js';
 import { USER_AGENT } from '../src/client-identity.js';
@@ -163,6 +164,34 @@ test('a userAgent that is not given shares with the default one', async () => {
   await settle();
   assert.equal(discoveries.length, 1);
   await cancelAll(...calls);
+});
+
+test('a call made after the rules on addresses were set does not join a search from before', async (t) => {
+  t.after(() => configure({ maxConnections: 1_000, blockIpv6: false }));
+  const { deps, discoveries, attempts, name } = fakes();
+  configure({ maxConnections: 1 });
+  const first = call(deps);
+  await settle();
+  // One is tried, and the other waits, named under the old rules.
+  name('2001:db8:1::1');
+  name('2001:db8:2::1');
+  await settle();
+  configure({ blockIpv6: true });
+  const second = call(deps);
+  await settle();
+  assert.equal(discoveries.length, 2);
+  assert.equal(attempts.length, 1);
+
+  configure({ maxConnections: 2 });
+  const third = call(deps);
+  await settle();
+  assert.equal(discoveries.length, 2, 'the limit on connections is no rule on addresses');
+
+  await cancelAll(first);
+  assert.equal(discoveries[0].destroyed, true);
+  assert.equal(discoveries[1].destroyed, false);
+  await cancelAll(second, third);
+  nothingKept();
 });
 
 test('one call times out with its own name and time, and the others get the result', async (t) => {

@@ -13,12 +13,15 @@ import { TorrentResolveError } from '../src/errors.js';
 import { announceHttp } from '../src/tracker/http-tracker.js';
 import { TrackerNames } from '../src/tracker/names.js';
 import { mockClock } from './helpers/mock-clock.js';
+import { standForPublicHttp } from './helpers/public-http.js';
 import { runSource } from './helpers/run-child.js';
 import { makeCertificate } from './helpers/test-certificate.js';
+import { PUBLIC } from './helpers/public-udp.js';
 
 const ANNOUNCE = { infoHash: Buffer.alloc(20, 1), peerId: Buffer.alloc(20, 2), port: 6881 };
 const REPLY = Buffer.from('d8:intervali900ee');
-const OK = { peers: [], interval: 900 };
+// `local`, as of a tracker on this machine that did not send the request elsewhere.
+const OK = { peers: [], interval: 900, local: true };
 const reply = (/** @type {any} */ _req, /** @type {http.ServerResponse} */ res) => res.end(REPLY);
 
 /**
@@ -90,7 +93,7 @@ function answerNames(t, checked, system = checked) {
 }
 
 /** @param {string} url @param {Record<string, any>} [extra] */
-const announce = (url, extra) => announceHttp(url, { ...ANNOUNCE, ...extra });
+const announce = (url, extra) => announceHttp(url, { ...ANNOUNCE, byCaller: true, ...extra });
 
 /** @param {Promise<any>} promise @param {RegExp} [cause] */
 async function rejectsAsTracker(promise, cause) {
@@ -111,12 +114,15 @@ test('only the address that was looked up is connected to, also after a redirect
     res.writeHead(302, { location: `http://moved.test:${checked.port}/a` }).end();
   });
   const other = await serve(t, reply, { host: '127.0.0.2', port: checked.port });
+  // Where a redirect leads is a stranger's word, so the new name has to stand for a public address.
+  const web = standForPublicHttp(t);
   const { names, askedSystem } = answerNames(
     t,
-    { 'tracker.test': ['127.0.0.1'], 'moved.test': ['127.0.0.1'] },
+    { 'tracker.test': ['127.0.0.1'], 'moved.test': [PUBLIC] },
     { 'tracker.test': ['127.0.0.2'], 'moved.test': ['127.0.0.2'] },
   );
-  assert.deepEqual(await announce(`http://tracker.test:${checked.port}/announce`, { names }), OK);
+  assert.deepEqual(await announce(`http://tracker.test:${checked.port}/announce`, { names }), { ...OK, local: false });
+  assert.deepEqual(web.connected, [['127.0.0.1'], [PUBLIC]]);
   assert.equal(checked.seen.requests.length, 2);
   assert.equal(other.seen.connections, 0);
   assert.deepEqual(askedSystem, []);
@@ -214,7 +220,7 @@ test('through a proxy named by a host name, a name that cannot be found here sti
     // Less than the proxy takes to make a tunnel.
     https.globalAgent.options.timeout = 200;
     const names = new TrackerNames(async () => { throw new Error('ENOTFOUND'); });
-    const opts = { infoHash: Buffer.alloc(20, 1), peerId: Buffer.alloc(20, 2), port: 6881, names };
+    const opts = { infoHash: Buffer.alloc(20, 1), peerId: Buffer.alloc(20, 2), port: 6881, byCaller: true, names };
     const announce = async (url, signal) => {
       try {
         console.log(JSON.stringify(await announceHttp(url, { ...opts, signal })));
@@ -233,7 +239,8 @@ test('through a proxy named by a host name, a name that cannot be found here sti
   `;
   const { results, failure } = await runSource(script);
   assert.equal(failure, null);
-  assert.deepEqual(results.slice(0, 2), [OK, OK]);
+  const unseen = { ...OK, local: false };
+  assert.deepEqual(results.slice(0, 2), [unseen, unseen]);
   assert.match(proxy.seen.requests[0].url ?? '', /^http:\/\/unfindable\.test\/announce\?info_hash=/);
   assert.match(results[2].error, /Failed to reach HTTP tracker https:\/\/refused\.test/);
   assert.equal(results[3], 0, 'sockets to the proxy left open');
@@ -353,7 +360,7 @@ test('a few KB that unpack to 1 GB are refused soon, and memory stays low', asyn
   const server = await serveEncoded(t, 'gzip, gzip', bomb);
   const script = `
     import { announceHttp } from ${JSON.stringify(new URL('../src/tracker/http-tracker.js', import.meta.url).href)};
-    const opts = { infoHash: Buffer.alloc(20, 1), peerId: Buffer.alloc(20, 2), port: 6881 };
+    const opts = { infoHash: Buffer.alloc(20, 1), peerId: Buffer.alloc(20, 2), port: 6881, byCaller: true };
     const error = await announceHttp(process.argv[1], opts).catch((error) => error.message);
     console.log(JSON.stringify({ error, ms: performance.now(), maxRssKb: process.resourceUsage().maxRSS }));
   `;
@@ -703,7 +710,7 @@ test('a reply in very many pieces is refused soon, and memory stays low', async 
   });
   const script = `
     import { announceHttp } from ${JSON.stringify(new URL('../src/tracker/http-tracker.js', import.meta.url).href)};
-    const opts = { infoHash: Buffer.alloc(20, 1), peerId: Buffer.alloc(20, 2), port: 6881 };
+    const opts = { infoHash: Buffer.alloc(20, 1), peerId: Buffer.alloc(20, 2), port: 6881, byCaller: true };
     const error = await announceHttp(process.argv[1], opts).catch((error) => error.cause?.message);
     console.log(JSON.stringify({ error, maxRssKb: process.resourceUsage().maxRSS }));
   `;

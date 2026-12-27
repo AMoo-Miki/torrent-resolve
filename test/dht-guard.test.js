@@ -10,9 +10,12 @@ import bencode from 'bencode';
 import { getSharedDht, shutdownSharedDht } from '../src/shared-dht.js';
 import { PeerDiscovery } from '../src/peer-discovery.js';
 import { compact, keepOffTheNetwork, pause, reply, stubNode, until } from './helpers/dht-stub.js';
+import { PUBLIC, PUBLIC_2, standForPublicUdp } from './helpers/public-udp.js';
 import { runChild, runSource } from './helpers/run-child.js';
 
 keepOffTheNetwork();
+// Nodes and peers that others name have to be at public addresses. Only the address differs.
+standForPublicUdp();
 
 const nodes = [];
 const stub = async (answer) => {
@@ -116,7 +119,12 @@ test('a lookup follows the nodes one node names and gets peers from the next', a
   );
   // With fewer than three nodes in hand, the package turns to its bootstrap nodes instead.
   const third = await stub();
-  const named = Buffer.concat([second, third].flatMap((node) => [node.id, compact(node.port)]));
+  const named = Buffer.concat(
+    [
+      [second, PUBLIC],
+      [third, PUBLIC_2],
+    ].flatMap(([node, address]) => [node.id, compact(node.port, address)]),
+  );
   const first = await stub(getPeersOnly((query, node) => reply(query, { id: node.id, nodes: named })));
   const dht = await dhtKnowing(first);
 
@@ -323,7 +331,7 @@ test('30 lookups share one listener for peers, and each gets only its own', asyn
   // The port of a peer tells which infohash it was given for.
   const node = await stub(
     getPeersOnly((query, self) =>
-      reply(query, { id: self.id, values: [compact(1_000 + Buffer.from(query.a.info_hash)[0])] }),
+      reply(query, { id: self.id, values: [compact(1_000 + Buffer.from(query.a.info_hash)[0], PUBLIC)] }),
     ),
   );
   const dht = await dhtKnowing(node);

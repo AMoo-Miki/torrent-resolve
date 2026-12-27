@@ -7,6 +7,7 @@ import { parseInfoBuffer } from './parse-torrent-buffer.js';
 import { generatePeerId, USER_AGENT } from './client-identity.js';
 import { WrongMetadataError } from './metadata-exchange.js';
 import { createConnectionShare, hostKey } from './connections.js';
+import { countRuleChanges } from './address-rules.js';
 import { PeerQueue } from './peer-queue.js';
 
 const PEER_TIMEOUT_MS = 8_000;
@@ -84,7 +85,9 @@ export function joinLookup(wanted, deps, waiter) {
 function sharingKey({ infoHash, trackers, magnetTrackers, userAgent = USER_AGENT }) {
   if (typeof userAgent !== 'string') return null;
   // A tracker can be anything that `URL` takes, and is read as the text that it gives.
-  return JSON.stringify([infoHash, userAgent, trackers.map(String), magnetTrackers]);
+  // Peers that wait in a search were checked by the rules of when they were named, so a call made
+  // after a change must not join one from before it.
+  return JSON.stringify([infoHash, userAgent, trackers.map(String), magnetTrackers, countRuleChanges()]);
 }
 
 /** @param {string} key @param {unknown} dht @param {Collaborators} deps */

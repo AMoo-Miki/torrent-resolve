@@ -6,6 +6,8 @@
  */
 import dgram from 'node:dgram';
 import { EventEmitter } from 'node:events';
+import net from 'node:net';
+import { isAllowedAddress } from './address-rules.js';
 import { decodeSmall, findKeys, readBytes } from './bencode.js';
 import { MAX_PEERS_PER_REPLY, startOfRun } from './tracker/compact-peers.js';
 
@@ -134,13 +136,21 @@ const encodeString = (value) => Buffer.concat([ascii(`${value.length}:`), value]
 const answerPacket = (body, id, type) =>
   Buffer.concat([ascii(`d1:${type}`), body, ascii('1:t'), encodeString(id), ascii(`1:y1:${type}e`)]);
 
+/** @param {Uint8Array} node an entry of "nodes": its id, its IPv4 address and its port */
+const mayBeAsked = (node) => isAllowedAddress(node.subarray(NODE_ID_BYTES, NODE_ID_BYTES + 4).join('.'));
+
 /**
  * @param {unknown} nodes
- * @returns {Uint8Array[]} the key and its whole entries, or nothing
+ * @returns {Uint8Array[]} the key and the whole entries of nodes that may be asked, or nothing
  */
 function nodesEntry(nodes) {
-  if (!isString(nodes) || nodes.length < NODE_BYTES) return [];
-  return [ascii('5:nodes'), encodeString(nodes.subarray(0, nodes.length - (nodes.length % NODE_BYTES)))];
+  if (!isString(nodes)) return [];
+  const whole = Array.from({ length: Math.floor(nodes.length / NODE_BYTES) }, (_, n) =>
+    nodes.subarray(n * NODE_BYTES, (n + 1) * NODE_BYTES),
+  );
+  const taken = whole.filter(mayBeAsked);
+  if (taken.length === 0) return [];
+  return [ascii('5:nodes'), encodeString(Buffer.concat(taken))];
 }
 
 /**
@@ -250,6 +260,13 @@ class DhtSocket extends EventEmitter {
    */
   send(buf, offset, length, port, address, callback) {
     this.#queries.expire();
+    // The nodes that others name are checked where they are read. What is left is the caller's own, so
+    // only the settings hold. Nothing is sent to a blocked one, which is then like a node that says
+    // nothing.
+    if (net.isIP(address) !== 0 && !isAllowedAddress(address, { byCaller: true })) {
+      process.nextTick(() => callback?.(null, length));
+      return;
+    }
     try {
       const query = readOurQuery(buf.subarray(offset, offset + length));
       if (query) {

@@ -13,7 +13,7 @@ import {
   startUdpTrackerStub,
 } from './helpers/udp-tracker-stub.js';
 
-const ANNOUNCE = { infoHash: Buffer.alloc(20, 1), peerId: Buffer.alloc(20, 2), port: 6881 };
+const ANNOUNCE = { infoHash: Buffer.alloc(20, 1), peerId: Buffer.alloc(20, 2), port: 6881, byCaller: true };
 const COMPACT_PEER = Buffer.from([1, 2, 3, 4, 0x1a, 0xe1]);
 const GOOD = { host: '1.2.3.4', port: 6881 };
 const GOOD_ENTRY = { ip: GOOD.host, port: GOOD.port };
@@ -55,7 +55,7 @@ const ANNOUNCE_SCRIPT = `
   import { announceHttp } from ${JSON.stringify(new URL('../src/tracker/http-tracker.js', import.meta.url).href)};
   for (const url of process.argv.slice(1)) {
     const warnings = [];
-    const opts = { infoHash: Buffer.alloc(20, 1), peerId: Buffer.alloc(20, 2), port: 6881 };
+    const opts = { infoHash: Buffer.alloc(20, 1), peerId: Buffer.alloc(20, 2), port: 6881, byCaller: true };
     opts.onWarning = (warning) => warnings.push(warning.message);
     const started = cpuTime();
     let outcome;
@@ -192,7 +192,7 @@ test('only the usable entries of a list are taken, in order', async () => {
 });
 
 test('peers that are neither a string nor a list are ignored', async () => {
-  assert.deepEqual(await announce({ peers: 5, peers6: GOOD_ENTRY }), { peers: [], interval: null });
+  assert.deepEqual(await announce({ peers: 5, peers6: GOOD_ENTRY }), { peers: [], interval: null, local: true });
 });
 
 test('a compact list whose length does not fit rejects the reply', async () => {
@@ -379,6 +379,7 @@ test('keys that name parts of every object change nothing', async () => {
   assert.deepEqual(await announce(`d${odd}5:peersl${listed}d9:__proto__d2:ip7:9.9.9.94:porti9eeeee`), {
     peers: [GOOD],
     interval: null,
+    local: true,
   });
 });
 
@@ -439,5 +440,5 @@ test('a reply that is not a dictionary is rejected', async () => {
 });
 
 test('bytes after the end are ignored', async () => {
-  assert.deepEqual(await announce('d8:intervali5eeGARBAGE'), { peers: [], interval: 5 });
+  assert.deepEqual(await announce('d8:intervali5eeGARBAGE'), { peers: [], interval: 5, local: true });
 });

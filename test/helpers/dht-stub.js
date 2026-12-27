@@ -13,7 +13,8 @@ export function keepOffTheNetwork() {
   const lookup = dns.lookup;
   dns.lookup = /** @type {any} */ (
     (host, ...rest) => {
-      if (isIP(host)) return lookup(host, ...rest);
+      // Node itself refuses a NUL, by throwing, and so it must here.
+      if (isIP(host) || String(host).includes('\0')) return lookup(host, ...rest);
       process.nextTick(rest.at(-1), Object.assign(new Error(`no names here: ${host}`), { code: 'ENOTFOUND' }));
     }
   );

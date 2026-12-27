@@ -9,12 +9,13 @@ import { TrackerClient } from '../src/tracker/index.js';
 import { announceUdp } from '../src/tracker/udp-tracker.js';
 import { mockRequests } from './helpers/fake-requests.js';
 import { startHttpTrackerStub, sendBencoded } from './helpers/http-tracker-stub.js';
+import { PUBLIC } from './helpers/public-udp.js';
 import { mockClock } from './helpers/mock-clock.js';
 import { buildAnnounceResponse, buildConnectResponse, startUdpTrackerStub } from './helpers/udp-tracker-stub.js';
 
 const INFO_HASH = '08ada5a7a6183aae1e09d831df6748d566095a10';
 const PEER_ID = Buffer.from('-qB5230-000000000001', 'ascii');
-const ANNOUNCE = { infoHash: Buffer.alloc(20, 1), peerId: PEER_ID, port: 6881 };
+const ANNOUNCE = { infoHash: Buffer.alloc(20, 1), peerId: PEER_ID, port: 6881, byCaller: true };
 const HTTP_URL = 'http://127.0.0.1:2/announce';
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -334,7 +335,8 @@ test("a magnet's live trackers are asked once the slow name ahead of them has en
   const asked = [];
   let failSlow = () => {};
   t.mock.method(dns, 'lookup', async (/** @type {string} */ host) => {
-    if (host !== 'slow.example') return [{ address: '127.0.0.1', family: 4 }];
+    // These are a magnet's trackers, which have to be at public addresses. No request leaves the test.
+    if (host !== 'slow.example') return [{ address: PUBLIC, family: 4 }];
     return new Promise((_resolve, reject) => {
       failSlow = () => reject(new Error('no such name'));
     });
@@ -387,7 +389,7 @@ test('UDP and HTTP announces work with an address and with a name', async () => 
       asked.push(host);
       return [{ address: '127.0.0.1', family: 4 }];
     });
-    const expected = { peers: [], interval: 900 };
+    const expected = { peers: [], interval: 900, local: true };
     assert.deepEqual(await announceUdp(udp.url, { ...ANNOUNCE, names }), expected);
     assert.deepEqual(await announceHttp(http.url, { ...ANNOUNCE, names }), expected);
     assert.deepEqual(asked, []);
@@ -421,7 +423,7 @@ test('an HTTP announce whose name cannot be looked up is fetched all the same', 
     throw new Error('ENOTFOUND');
   });
   const url = 'http://proxied.test/announce';
-  assert.deepEqual(await announceHttp(url, { ...ANNOUNCE, names }), { peers: [], interval: 600 });
+  assert.deepEqual(await announceHttp(url, { ...ANNOUNCE, names }), { peers: [], interval: 600, local: false });
   assert.equal(fetch.mock.callCount(), 1);
   assert.ok(fetch.mock.calls[0].arguments[0].href.startsWith(`${url}?info_hash=`));
 });
@@ -460,9 +462,10 @@ test('an HTTP redirect is followed once its name is known, and fails when that t
     return url.startsWith('http://moved.test') ? answer() : redirect('//moved.test/a?b=1');
   });
   const asked = [];
+  // Where a redirect leads is a stranger's word, so it has to be a public address.
   const names = await namesWith(async (host) => {
     asked.push(host);
-    return [{ address: '127.0.0.1', family: 4 }];
+    return [{ address: PUBLIC, family: 4 }];
   });
   await announceHttp(HTTP_URL, { ...ANNOUNCE, names, userAgent: 'x' });
   assert.deepEqual(asked, ['moved.test']);
@@ -522,7 +525,8 @@ test("a redirect's name counts for the same lookup and goes as early as the trac
   const names = /** @type {any} */ ({
     lookUp: async (/** @type {string} */ host, /** @type {any} */ { owner, first }) => {
       asked.push({ host, owner, first });
-      return { address: '127.0.0.1', family: 4 };
+      // Where the redirect leads has to be a public address. No request leaves the test.
+      return { address: PUBLIC, family: 4, all: [{ address: PUBLIC, family: 4 }] };
     },
   });
   const owner = {};

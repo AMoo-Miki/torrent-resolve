@@ -13,7 +13,14 @@ const PEER_ID = Buffer.from('-qB5230-000000000001', 'ascii').subarray(0, 20);
 const FAST_SCHEDULE = [50, 100];
 
 function baseOpts(extra = {}) {
-  return { infoHash: INFO_HASH, peerId: PEER_ID, port: 6881, retransmitScheduleMs: FAST_SCHEDULE, ...extra };
+  return {
+    infoHash: INFO_HASH,
+    peerId: PEER_ID,
+    port: 6881,
+    byCaller: true,
+    retransmitScheduleMs: FAST_SCHEDULE,
+    ...extra,
+  };
 }
 
 test('a normal announce returns the peers the stub sent', async () => {
@@ -26,7 +33,7 @@ test('a normal announce returns the peers the stub sent', async () => {
   });
   try {
     const result = await announceUdp(stub.url, baseOpts());
-    assert.deepEqual(result, { peers: [{ host: '1.2.3.4', port: 6881 }], interval: 900 });
+    assert.deepEqual(result, { peers: [{ host: '1.2.3.4', port: 6881 }], interval: 900, local: true });
   } finally {
     await stub.close();
   }
@@ -137,7 +144,10 @@ test('the default retransmit schedule gives up after one ~5s attempt, not the ol
   const stub = await startUdpTrackerStub({}); // never responds to anything
   const startedAt = Date.now();
   try {
-    await assert.rejects(announceUdp(stub.url, { infoHash: INFO_HASH, peerId: PEER_ID, port: 6881 }), /timed out/);
+    await assert.rejects(
+      announceUdp(stub.url, { infoHash: INFO_HASH, peerId: PEER_ID, port: 6881, byCaller: true }),
+      /timed out/,
+    );
     const elapsedMs = Date.now() - startedAt;
     assert.ok(elapsedMs >= 4_500 && elapsedMs < 8_000, `expected ~5s, took ${elapsedMs}ms`);
   } finally {

@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { TrackerClient } from './tracker/index.js';
 import { listenForDhtPeers } from './dht-peers.js';
+import { isAllowedAddress } from './address-rules.js';
 import { USER_AGENT as DEFAULT_USER_AGENT } from './client-identity.js';
 
 const DHT_RELOOKUP_INTERVAL_MS = 15_000;
@@ -9,6 +10,7 @@ const DHT_RELOOKUP_INTERVAL_MS = 15_000;
  * Sources peers for a single infoHash from both the shared warm DHT singleton and (if any
  * trackers were supplied) a per-call tracker client, emitted as `'peer'` events: each time a peer
  * is named, with who named it as the second argument — a tracker's URL, or a DHT node's address.
+ * A peer at an address that may not be connected to is not emitted.
  * Also emits `'warning'` for non-fatal tracker issues (bad/unreachable
  * tracker) — callers should log these but never treat them as fatal to the overall attempt.
  */
@@ -57,8 +59,13 @@ export class PeerDiscovery extends EventEmitter {
         userAgent: this.userAgent,
       });
       this._tracker.on('warning', (/** @type {Error} */ err) => this.emit('warning', err));
-      this._tracker.on('peer', (/** @type {{host: string, port: number}} */ peer, /** @type {string} */ url) =>
-        this._emitPeer(peer, url),
+      this._tracker.on(
+        'peer',
+        (
+          /** @type {{host: string, port: number}} */ peer,
+          /** @type {string} */ url,
+          /** @type {boolean} */ byCaller,
+        ) => this._emitPeer(peer, url, byCaller),
       );
       this._tracker.start();
     }
@@ -72,8 +79,10 @@ export class PeerDiscovery extends EventEmitter {
   /**
    * @param {{host: string, port: number}} peer
    * @param {string|undefined} source
+   * @param {boolean} [byCaller]
    */
-  _emitPeer(peer, source) {
+  _emitPeer(peer, source, byCaller = false) {
+    if (!isAllowedAddress(peer.host, { byCaller })) return;
     this.emit('peer', { host: peer.host, port: peer.port }, source);
   }
 

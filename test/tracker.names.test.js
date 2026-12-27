@@ -11,7 +11,11 @@ const V4 = { address: '10.0.0.1', family: 4 };
 const V6 = { address: '2001:db8::1', family: 6 };
 
 /** What `lookUp` gives for one of `all` the addresses of a name. */
-const answerOf = (/** @type {object} */ one, /** @type {object[]} */ all = [one]) => ({ ...one, all });
+const answerOf = (/** @type {object} */ one, /** @type {object[]} */ all = [one]) => ({
+  ...one,
+  all,
+  lostPublic: false,
+});
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 

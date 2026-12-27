@@ -40,6 +40,7 @@ test('an announceUdp() call with nothing else keeping the event loop alive still
         infoHash: Buffer.alloc(20),
         peerId: Buffer.alloc(20),
         port: 6881,
+        byCaller: true,
         retransmitScheduleMs: [200],
       }).catch(() => {}).finally(() => { settled = true })
     `;
