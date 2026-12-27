@@ -266,21 +266,12 @@ function assertUnusedFieldsWellFormed(bytes, createdByAt, urlListAt) {
 }
 
 /**
- * Parses a bencoded torrent: either a whole .torrent file, or the bare `{ info }` wrapper that
- * ut_metadata emits. Throws an Error if it is not valid bencode or a field is missing or malformed.
- * Bytes after the end of the torrent are ignored.
- *
- * The bytes are untrusted. This function only computes the infohash; comparing it with an expected
- * one is up to whoever asked for a specific torrent.
- * @param {Uint8Array} buffer
- * @returns {ParsedTorrent}
+ * The `info` dictionary at `at`: finds its fields and checks the ones that must be there.
+ * @param {Uint8Array} bytes checked bencode
+ * @param {number} at
  */
-export function parseTorrentBuffer(buffer) {
-  scan(buffer);
-  const torrent = findKeys(buffer, 0, ['info', 'announce', 'announce-list', 'creation date', 'created by', 'url-list']);
-  const infoAt = torrent?.info;
-  ensure(infoAt !== undefined, 'info');
-  const info = findKeys(buffer, infoAt, [
+function readInfo(bytes, at) {
+  const info = findKeys(bytes, at, [
     'name',
     'name.utf-8',
     'piece length',
@@ -293,22 +284,65 @@ export function parseTorrentBuffer(buffer) {
   ]);
   ensure(info, 'info');
 
-  const nameBytes = readString(buffer, info['name.utf-8'] ?? info.name, 'info.name');
-  ensure(!isAbsentOrZero(buffer, info['piece length']), "info['piece length']");
-  readString(buffer, info.pieces, 'info.pieces');
-  assertUnusedFieldsWellFormed(buffer, torrent?.['created by'], torrent?.['url-list']);
-  const { name, length, files } = readFiles(buffer, info, nameBytes);
+  const nameBytes = readString(bytes, info['name.utf-8'] ?? info.name, 'info.name');
+  ensure(!isAbsentOrZero(bytes, info['piece length']), "info['piece length']");
+  readString(bytes, info.pieces, 'info.pieces');
+  return { info, nameBytes };
+}
 
+/**
+ * What a result says about the torrent that comes from its `info`.
+ * @param {Uint8Array} bytes checked bencode
+ * @param {number} at where `info` is
+ * @param {ReturnType<typeof readInfo>} read
+ */
+function describeInfo(bytes, at, { info, nameBytes }) {
+  const { name, length, files } = readFiles(bytes, info, nameBytes);
   return {
     name,
     // Of the bytes as they are: encoding the decoded dictionary again can give others.
     infoHash: createHash('sha1')
-      .update(buffer.subarray(infoAt, scan(buffer, infoAt)))
+      .update(bytes.subarray(at, scan(bytes, at)))
       .digest('hex'),
-    created: readCreated(buffer, torrent?.['creation date']),
     length,
     files,
-    private: !isAbsentOrZero(buffer, info.private),
+    private: !isAbsentOrZero(bytes, info.private),
+  };
+}
+
+/**
+ * Parses a bencoded .torrent file. Throws an Error if it is not valid bencode or a field is missing or malformed.
+ * Bytes after the end of the torrent are ignored.
+ *
+ * The bytes are untrusted. This function only computes the infohash; comparing it with an expected
+ * one is up to whoever asked for a specific torrent.
+ * @param {Uint8Array} buffer
+ * @returns {ParsedTorrent}
+ */
+export function parseTorrentBuffer(buffer) {
+  scan(buffer);
+  const torrent = findKeys(buffer, 0, ['info', 'announce', 'announce-list', 'creation date', 'created by', 'url-list']);
+  const infoAt = torrent?.info;
+  ensure(infoAt !== undefined, 'info');
+  const read = readInfo(buffer, infoAt);
+  assertUnusedFieldsWellFormed(buffer, torrent?.['created by'], torrent?.['url-list']);
+
+  return {
+    ...describeInfo(buffer, infoAt, read),
+    created: readCreated(buffer, torrent?.['creation date']),
     announce: readAnnounce(buffer, torrent?.['announce-list'], torrent?.announce),
   };
+}
+
+/**
+ * Parses a bare `info` dictionary, as peers hand it over (BEP 9). Throws an Error like
+ * parseTorrentBuffer, and also if anything follows the dictionary.
+ *
+ * The bytes are untrusted, and the infohash is only computed here, not compared.
+ * @param {Uint8Array} bytes
+ * @returns {ParsedTorrent}
+ */
+export function parseInfoBuffer(bytes) {
+  if (scan(bytes) !== bytes.length) throw new Error('Torrent has bytes after the end of info');
+  return { ...describeInfo(bytes, 0, readInfo(bytes, 0)), created: null, announce: [] };
 }

@@ -38,12 +38,9 @@ export function buildTorrentFixture({
   return { buffer: Buffer.from(bencode.encode(torrent)), infoHash };
 }
 
-/**
- * Builds just the bencoded {info: {...}} buffer that ut_metadata's 'metadata' event emits
- * (i.e. no announce/creation-date wrapper — matches what the magnet/hash path actually gets).
- */
+/** Builds just the bencoded `info` dictionary, which is what a peer hands over. */
 export function buildMetadataOnlyFixture({ name = 'test-file.txt', length = 1024, private: isPrivate = false } = {}) {
   const info = buildInfo({ name, length, isPrivate });
   const infoHash = createHash('sha1').update(bencode.encode(info)).digest('hex');
-  return { buffer: Buffer.from(bencode.encode({ info })), infoHash };
+  return { buffer: Buffer.from(bencode.encode(info)), infoHash };
 }

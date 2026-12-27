@@ -189,7 +189,7 @@ test('metadata that is not a valid torrent rejects with TorrentResolveError, not
         this.emit('peer', { host: 'peer', port: 1 });
       }
     },
-    fetchMetadataFromPeer: releasingSlot(async () => Buffer.from('d4:infod5:filesleee')),
+    fetchMetadataFromPeer: releasingSlot(async () => Buffer.from('d5:fileslee')),
   };
   const args = { infoHash: VALID_HASH, magnetAnnounce: [], untrustedName: null, opts: { timeoutSeconds: 5 } };
   await assert.rejects(resolveByInfoHash(args, deps), (err) => {
@@ -611,7 +611,7 @@ test('returns the infohash that was asked for, though the copy of the metadata i
   // The hash of a torrent whose keys are not sorted, and the sorted copy that arrives for it.
   const original = 'd4:name1:n6:lengthi5e12:piece lengthi1e6:pieces1:xe';
   const infoHash = createHash('sha1').update(original).digest('hex');
-  const copy = Buffer.from('d4:infod6:lengthi5e4:name1:n12:piece lengthi1e6:pieces1:xee');
+  const copy = Buffer.from('d6:lengthi5e4:name1:n12:piece lengthi1e6:pieces1:xe');
   let discovery;
   const deps = {
     getSharedDht: async () => makeFakeDht(),

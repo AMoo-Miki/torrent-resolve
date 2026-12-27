@@ -1,12 +1,12 @@
 import { parseMagnet } from './parse-magnet.js';
-import { parseTorrentBuffer } from './parse-torrent-buffer.js';
+import { parseInfoBuffer } from './parse-torrent-buffer.js';
 import { assertValidInfoHash, assertValidTimeoutSeconds } from './validate.js';
 import { TorrentResolveError, TorrentTimeoutError } from './errors.js';
 import { buildTrackerList } from './trackers.js';
 import { generatePeerId } from './client-identity.js';
 import { getSharedDht } from './shared-dht.js';
 import { PeerDiscovery } from './peer-discovery.js';
-import { fetchMetadataFromPeer } from './metadata-exchange.js';
+import { fetchMetadataFromPeer, WrongMetadataError } from './metadata-exchange.js';
 import { createConnectionShare } from './connections.js';
 
 const DEFAULT_TIMEOUT_SECONDS = 600; // 10 minutes
@@ -160,14 +160,15 @@ export async function resolveByInfoHash({ infoHash, magnetAnnounce, untrustedNam
         slot,
       });
       winResolve(buf);
-    } catch {
+    } catch (error) {
       // Individual peer/connection failures are never fatal to the overall attempt — only
       // exhausting the timeout budget below is. They are often temporary too: a peer that is
       // out of slots, or that refuses a second connection from the same address while another
       // resolve is talking to it, can accept one seconds later. Discovery reports each peer
       // only once, so without a retry here a small swarm that is briefly busy would leave the
-      // rest of the budget idle.
-      if (controller.signal.aborted) return;
+      // rest of the budget idle. A peer that hands over the wrong metadata is the exception: it
+      // would only send it again.
+      if (controller.signal.aborted || error instanceof WrongMetadataError) return;
       const timer = setTimeout(() => {
         retryTimers.delete(timer);
         tryPeer(peer, Math.min(retryDelayMs * 2, PEER_RETRY_MAX_MS));
@@ -209,14 +210,14 @@ export async function resolveByInfoHash({ infoHash, magnetAnnounce, untrustedNam
 
   let parsedResult;
   try {
-    parsedResult = parseTorrentBuffer(resultBuf);
+    parsedResult = parseInfoBuffer(resultBuf);
   } catch (cause) {
     // The bytes match the infohash, so every peer would send the same ones.
     throw new TorrentResolveError(`The metadata for ${infoHash} is not a valid torrent`, { cause });
   }
   return {
     name: parsedResult.name,
-    // The one asked for: the bytes were checked against it, and this copy of them may be re-encoded.
+    // The one asked for, which the bytes were checked against.
     infoHash,
     length: parsedResult.length,
     files: parsedResult.files,
