@@ -1,4 +1,5 @@
-import parseTorrent from 'parse-torrent';
+import { parseMagnet } from './parse-magnet.js';
+import { parseTorrentBuffer } from './parse-torrent-buffer.js';
 import { assertValidInfoHash, assertValidTimeoutSeconds } from './validate.js';
 import { TorrentResolveError, TorrentTimeoutError } from './errors.js';
 import { buildTrackerList } from './trackers.js';
@@ -7,7 +8,6 @@ import { getSharedDht } from './shared-dht.js';
 import { PeerDiscovery } from './peer-discovery.js';
 import { fetchMetadataFromPeer } from './metadata-exchange.js';
 import { createConnectionShare } from './connections.js';
-import { normalizeFiles } from './file-list.js';
 
 const DEFAULT_TIMEOUT_SECONDS = 600; // 10 minutes
 const PEER_TIMEOUT_MS = 8_000;
@@ -29,7 +29,7 @@ const defaultDeps = { getSharedDht, PeerDiscovery, fetchMetadataFromPeer };
  * @property {string} name - verified via BEP 9's sha1 check, NOT the magnet's untrusted `dn`
  * @property {string} infoHash - lowercase 40-char hex
  * @property {number} length - total size in bytes
- * @property {import('./file-list.js').TorrentFile[]} files
+ * @property {import('./parse-torrent-buffer.js').TorrentFile[]} files
  * @property {boolean} private - BEP 27 flag. Only knowable after metadata arrives (it's inside
  *   the info dict, delivered alongside name/length/etc via BEP 9) — by definition too late to
  *   have skipped DHT/trackers for a private torrent, since discovering peers via DHT/trackers is
@@ -58,31 +58,19 @@ const defaultDeps = { getSharedDht, PeerDiscovery, fetchMetadataFromPeer };
  * @returns {Promise<MagnetTorrentInfo>}
  */
 export async function resolveMagnet(magnetUri, opts = {}) {
+  if (typeof magnetUri !== 'string') {
+    throw new TorrentResolveError(`Invalid magnet URI: expected a string, got ${typeof magnetUri}`);
+  }
   let parsed;
   try {
-    parsed = await parseTorrent(magnetUri);
+    parsed = parseMagnet(magnetUri);
   } catch (cause) {
     throw new TorrentResolveError(`Invalid magnet URI: ${JSON.stringify(magnetUri)}`, { cause });
   }
-  // Defense-in-depth, not currently reachable: parse-torrent's own magnet-string branch already
-  // throws "Invalid torrent identifier" (caught above) whenever its parsed infoHash would be
-  // falsy, for every falsy case verified (no xt=, empty btih, short btih) — so today this
-  // function's own catch above always fires first. Kept in case a future parse-torrent version
-  // stops guaranteeing that and starts returning an object with a falsy infoHash instead.
-  /* c8 ignore start */
-  if (!parsed.infoHash) {
-    throw new TorrentResolveError(
-      `Magnet URI has no v1 BitTorrent infohash (only v1/40-hex infohashes are supported): ${JSON.stringify(magnetUri)}`,
-    );
-  }
-  /* c8 ignore stop */
 
   return resolveByInfoHash({
     infoHash: assertValidInfoHash(parsed.infoHash),
-    // Defense-in-depth, not currently reachable: magnet-uri always sets .announce to an array
-    // (empty when the magnet has no tr=), never null/undefined, so this fallback's right side
-    // never fires today. Kept in case a future magnet-uri version stops guaranteeing that.
-    magnetAnnounce: parsed.announce /* c8 ignore next */ ?? [],
+    magnetAnnounce: parsed.announce,
     untrustedName: parsed.dn ?? null,
     opts,
   });
@@ -219,13 +207,20 @@ export async function resolveByInfoHash({ infoHash, magnetAnnounce, untrustedNam
     discovery.destroy();
   }
 
-  const parsedResult = await parseTorrent(resultBuf);
+  let parsedResult;
+  try {
+    parsedResult = parseTorrentBuffer(resultBuf);
+  } catch (cause) {
+    // The bytes match the infohash, so every peer would send the same ones.
+    throw new TorrentResolveError(`The metadata for ${infoHash} is not a valid torrent`, { cause });
+  }
   return {
     name: parsedResult.name,
-    infoHash: parsedResult.infoHash,
+    // The one asked for: the bytes were checked against it, and this copy of them may be re-encoded.
+    infoHash,
     length: parsedResult.length,
-    files: normalizeFiles(parsedResult.files),
-    private: parsedResult.private ?? false,
+    files: parsedResult.files,
+    private: parsedResult.private,
     trackers: trackerList,
   };
 }

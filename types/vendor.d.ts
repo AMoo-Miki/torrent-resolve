@@ -6,4 +6,4 @@ declare module 'bittorrent-protocol';
 declare module 'ut_metadata';
 declare module 'bencode';
 declare module 'bittorrent-dht';
-declare module 'parse-torrent';
+declare module 'magnet-uri';

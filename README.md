@@ -97,7 +97,8 @@ byte for byte, which is the point: the magnet's `dn` said `Sintel` and so does t
 result is the one that was checked.
 
 `files[].path` is always forward-slash separated, on every platform, matching the torrent itself
-rather than the host you happen to run on.
+rather than the host you happen to run on. One that starts with a drive letter gets `./` in front,
+as in `./C:/x`, so that on Windows `path.resolve(folder, path)` stays inside the folder.
 
 ### Options for `resolveMagnet`, `resolveInfoHash` and `resolve`
 

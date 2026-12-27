@@ -1,7 +1,14 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import parseTorrent from 'parse-torrent';
-import { resolveMagnet, resolveInfoHash, resolveTorrentFile, shutdownSharedDht } from '../../src/index.js';
+import { randomBytes } from 'node:crypto';
+import {
+  TorrentTimeoutError,
+  resolveMagnet,
+  resolveInfoHash,
+  resolveTorrentFile,
+  shutdownSharedDht,
+} from '../../src/index.js';
+import { parseMagnet } from '../../src/parse-magnet.js';
 import { torrentUrl, magnets } from './fixtures.generated.js';
 
 // Always live — hits the real internet (real DHT + real trackers). No opt-in gate: this whole
@@ -26,7 +33,8 @@ test('resolveMagnet resolves a real, well-known magnet end-to-end', { timeout: 9
   assert.ok(result.length > 0);
   assert.ok(Array.isArray(result.files) && result.files.length > 0);
   assert.equal(result.private, false);
-  assert.ok(Array.isArray(result.trackers) && result.trackers.length > 0);
+  assert.ok(result.trackers.length > 0);
+  assert.deepEqual(result.trackers, parseMagnet(fixture.uri).announce);
 });
 
 test('resolveMagnet resolves a bare xt=-only magnet (no dn, no tr param), given trackers via opts', {
@@ -36,7 +44,7 @@ test('resolveMagnet resolves a bare xt=-only magnet (no dn, no tr param), given 
   // back to []/null inside resolveMagnet. Trackers still come in via opts.trackers (not DHT
   // alone) to keep this fast and reliable, same as every other tracker-assisted test here.
   const fixture = magnets[2];
-  const { announce: trackers } = await parseTorrent(fixture.uri);
+  const { announce: trackers } = parseMagnet(fixture.uri);
   const bareUri = `magnet:?xt=urn:btih:${fixture.infoHash}`;
   const result = await resolveMagnet(bareUri, { trackers, timeoutSeconds: 60 });
   assert.equal(result.infoHash, fixture.infoHash);
@@ -44,11 +52,21 @@ test('resolveMagnet resolves a bare xt=-only magnet (no dn, no tr param), given 
   assert.deepEqual(result.trackers, trackers);
 });
 
+test('resolveMagnet reports the dn as untrustedName when nobody has the torrent', { timeout: 30_000 }, async () => {
+  const infoHash = randomBytes(20).toString('hex');
+  await assert.rejects(resolveMagnet(`magnet:?xt=urn:btih:${infoHash}&dn=a+b`, { timeoutSeconds: 1 }), (err) => {
+    assert.ok(err instanceof TorrentTimeoutError);
+    assert.equal(err.infoHash, infoHash);
+    assert.equal(err.untrustedName, 'a b');
+    return true;
+  });
+});
+
 test('resolveInfoHash resolves a bare infohash end-to-end, given explicit trackers', { timeout: 90_000 }, async () => {
   // Unlike resolveMagnet, a bare infohash carries no trackers of its own — reuse a fixture
   // magnet's own tracker list (real, live UDP trackers) rather than hand-maintaining a second one.
   const fixture = magnets[1];
-  const { announce: trackers } = await parseTorrent(fixture.uri);
+  const { announce: trackers } = parseMagnet(fixture.uri);
   const result = await resolveInfoHash(fixture.infoHash, { trackers, timeoutSeconds: 60 });
   assert.equal(result.infoHash, fixture.infoHash);
   assert.equal(result.name, fixture.name);

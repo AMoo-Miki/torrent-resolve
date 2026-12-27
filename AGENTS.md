@@ -288,7 +288,7 @@ expression; put an `await` between the comment and the expression and the hint s
 applying — no error, just a wrong inferred type.
 
 Ambient module declarations for untyped dependencies live in `types/`, not `src/`. `files`
-publishes `src/`, and shipping `declare module 'parse-torrent'` to consumers would suppress type
+publishes `src/`, and shipping `declare module 'magnet-uri'` to consumers would suppress type
 errors in their code.
 
 ---

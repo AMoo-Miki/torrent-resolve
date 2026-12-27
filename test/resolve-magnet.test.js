@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { resolveByInfoHash, resolveInfoHash } from '../src/resolve-magnet.js';
+import { resolveByInfoHash, resolveInfoHash, resolveMagnet } from '../src/resolve-magnet.js';
 import { configure, createConnectionShare } from '../src/connections.js';
 import { mockClock } from './helpers/mock-clock.js';
 import { TorrentTimeoutError, TorrentResolveError } from '../src/errors.js';
@@ -178,6 +179,29 @@ test('throws TorrentTimeoutError with best-effort infoHash/name when the budget 
   );
 });
 
+test('metadata that is not a valid torrent rejects with TorrentResolveError, not the parser error', async () => {
+  let discovery;
+  const deps = {
+    getSharedDht: async () => makeFakeDht(),
+    PeerDiscovery: class extends FakePeerDiscovery {
+      start() {
+        discovery = this;
+        this.emit('peer', { host: 'peer', port: 1 });
+      }
+    },
+    fetchMetadataFromPeer: releasingSlot(async () => Buffer.from('d4:infod5:filesleee')),
+  };
+  const args = { infoHash: VALID_HASH, magnetAnnounce: [], untrustedName: null, opts: { timeoutSeconds: 5 } };
+  await assert.rejects(resolveByInfoHash(args, deps), (err) => {
+    assert.ok(err instanceof TorrentResolveError);
+    assert.ok(!(err instanceof TorrentTimeoutError));
+    assert.ok(err.message.includes(VALID_HASH));
+    assert.match(/** @type {Error} */ (err.cause).message, /info\.name/);
+    return true;
+  });
+  assert.equal(discovery.destroyed, true);
+});
+
 test('a failing peer attempt does not abort the overall attempt — another peer can still win', async () => {
   const { buffer } = buildMetadataOnlyFixture({ name: 'second-peer-wins.iso' });
   let discoveryInstance;
@@ -207,6 +231,18 @@ test('a failing peer attempt does not abort the overall attempt — another peer
 
   const result = await resultPromise;
   assert.equal(result.name, 'second-peer-wins.iso');
+});
+
+test('resolveMagnet rejects anything but a string with a short TorrentResolveError', async () => {
+  const circular = { infoHash: VALID_HASH };
+  circular.self = circular;
+  for (const input of [undefined, null, 5, 5n, Symbol('x'), circular, Buffer.alloc(200_000), new String(VALID_HASH)]) {
+    await assert.rejects(resolveMagnet(/** @type {any} */ (input)), (err) => {
+      assert.ok(err instanceof TorrentResolveError);
+      assert.match(err.message, /^Invalid magnet URI: expected a string, got \w+$/);
+      return true;
+    });
+  }
 });
 
 test('resolveInfoHash requires a non-empty trackers array', async () => {
@@ -569,4 +605,31 @@ test('peers that waited for a full limit do not all start at once when it frees 
   assert.equal(lookup.attempts.length, 40);
   advance(60_000);
   await settle();
+});
+
+test('returns the infohash that was asked for, though the copy of the metadata is re-encoded', async () => {
+  // The hash of a torrent whose keys are not sorted, and the sorted copy that arrives for it.
+  const original = 'd4:name1:n6:lengthi5e12:piece lengthi1e6:pieces1:xe';
+  const infoHash = createHash('sha1').update(original).digest('hex');
+  const copy = Buffer.from('d4:infod6:lengthi5e4:name1:n12:piece lengthi1e6:pieces1:xee');
+  let discovery;
+  const deps = {
+    getSharedDht: async () => makeFakeDht(),
+    PeerDiscovery: class extends FakePeerDiscovery {
+      constructor(args) {
+        super(args);
+        discovery = this;
+      }
+    },
+    fetchMetadataFromPeer: releasingSlot(async () => copy),
+  };
+
+  const promise = resolveByInfoHash(
+    { infoHash, magnetAnnounce: [], untrustedName: null, opts: { timeoutSeconds: 5 } },
+    deps,
+  );
+  await new Promise((r) => setImmediate(r));
+  discovery.emit('peer', { host: 'peer', port: 1 });
+
+  assert.equal((await promise).infoHash, infoHash);
 });

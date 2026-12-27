@@ -54,7 +54,7 @@
     "bencode": "^4.0.1",
     "bittorrent-dht": "^11.0.12",
     "bittorrent-protocol": "^5.0.9",
-    "parse-torrent": "^11.0.24",
+    "magnet-uri": "^7.0.10",
     "ut_metadata": "^5.0.1"
   },
   "devDependencies": {

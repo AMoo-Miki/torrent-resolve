@@ -1,0 +1,56 @@
+/**
+ * Builds one large or damaged torrent, named by the argument, parses it, and prints what happened.
+ * Run as its own process, with a memory limit and a timeout.
+ */
+import { parseTorrentBuffer } from '../../src/parse-torrent-buffer.js';
+import { encode, raw } from './torrent-bytes.js';
+
+const LIMIT = 16 * 1024 * 1024;
+
+/** @param {Record<string, any>} info */
+const torrent = (info) => encode({ info: { name: 'n', 'piece length': 1, pieces: 'x', ...info } });
+
+/** @param {number} count @param {string} part @returns a list of `count` equal strings */
+const repeated = (count, part) => raw(`l${`${part.length}:${part}`.repeat(count)}e`);
+
+const file = (/** @type {any} */ path) => ({ length: 0, path });
+
+/** @type {Record<string, () => Uint8Array>} */
+const cases = {
+  // One file with no path: the name and one more for it.
+  nameAtLimit: () => torrent({ name: 'a'.repeat(LIMIT - 1), length: 0 }),
+  nameOverLimit: () => torrent({ name: 'a'.repeat(LIMIT), length: 0 }),
+  // Sixteen files of 1 MiB each: an empty name and one more for it, then one part and one more.
+  pathsAtLimit: () => torrent({ name: '', files: Array(16).fill(file(['a'.repeat(1024 * 1024 - 2)])) }),
+  pathsOverLimit: () =>
+    torrent({
+      name: '',
+      files: [...Array(15).fill(file(['a'.repeat(1024 * 1024 - 2)])), file(['a'.repeat(1024 * 1024 - 1)])],
+    }),
+  emptyPartsAtLimit: () => torrent({ name: '', files: [file(repeated(LIMIT - 1, ''))] }),
+  emptyPartsOverLimit: () => torrent({ name: '', files: [file(repeated(LIMIT, ''))] }),
+  longNameManyFiles: () => torrent({ name: 'a'.repeat(1_000_000), files: Array(5000).fill(file(['b'])) }),
+  millionParts: () => torrent({ files: [file(repeated(1_000_000, 'abcdefghijklmnop'))] }),
+  millionShortParts: () => torrent({ files: [file(repeated(1_000_000, 'a'))] }),
+  manyDotDot: () =>
+    torrent({
+      files: [file(raw(`l${1024 * 1024}:${'a'.repeat(1024 * 1024)}${'1:b2:..'.repeat(100_000)}e`))],
+    }),
+  onlySeparators: () => torrent({ files: [file(['/'.repeat(10_000_000)])] }),
+  negativeLengthList: () => Buffer.from('l-3:'),
+  negativeLengthDictionary: () => Buffer.from('d-3:'),
+  negativeLengthInInfo: () => Buffer.from('d4:infod-3:'),
+};
+
+const input = cases[process.argv[2]]();
+let outcome;
+const started = performance.now();
+try {
+  const result = parseTorrentBuffer(input);
+  const ms = performance.now() - started;
+  outcome = { files: result.files.length, pathLength: result.files[0].path.length, ms };
+} catch (error) {
+  const { name, message } = /** @type {Error} */ (error);
+  outcome = { error: name, message };
+}
+process.stdout.write(JSON.stringify(outcome));

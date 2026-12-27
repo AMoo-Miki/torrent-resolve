@@ -38,7 +38,7 @@ test('dispatches an https:// URL to resolveTorrentFile', async () => {
 });
 
 test('dispatches a magnet: URI to resolveMagnet, without touching the network', async () => {
-  // A magnet with no xt= at all fails parse-torrent's own synchronous validation, surfaced by
+  // A magnet with no xt= at all fails parseMagnet's own validation, surfaced by
   // resolveMagnet as "Invalid magnet URI" — before any DHT/tracker call — enough to prove
   // resolve() reached resolveMagnet.
   await assert.rejects(() => resolve('magnet:?dn=no-xt-param'), TorrentResolveError);

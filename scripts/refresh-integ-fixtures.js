@@ -12,7 +12,7 @@ import { writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import parseTorrent from 'parse-torrent';
+import { parseTorrentBuffer } from '../src/parse-torrent-buffer.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -102,7 +102,7 @@ async function torrentUrlToMagnetFixture(torrentUrl, trackers) {
   const res = await fetch(torrentUrl);
   if (!res.ok) throw new Error(`GET ${torrentUrl} -> HTTP ${res.status}`);
   const buf = Buffer.from(await res.arrayBuffer());
-  const parsed = await parseTorrent(buf);
+  const parsed = parseTorrentBuffer(buf);
 
   const params = [
     `xt=urn:btih:${parsed.infoHash}`,

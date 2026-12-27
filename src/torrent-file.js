@@ -1,8 +1,7 @@
-import parseTorrent from 'parse-torrent';
+import { parseTorrentBuffer } from './parse-torrent-buffer.js';
 import { assertHttpsUrl } from './validate.js';
 import { TorrentResolveError } from './errors.js';
 import { USER_AGENT } from './client-identity.js';
-import { normalizeFiles } from './file-list.js';
 
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024; // 4 MB — real-world .torrent files are near-always <1MB
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
@@ -13,7 +12,7 @@ const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
  * @property {string} infoHash - lowercase 40-char hex
  * @property {Date|null} created
  * @property {number} length - total size in bytes
- * @property {import('./file-list.js').TorrentFile[]} files
+ * @property {import('./parse-torrent-buffer.js').TorrentFile[]} files
  * @property {boolean} private - BEP 27 flag
  * @property {string[]} trackers - the .torrent's own announce list, as embedded (no
  *   enrichment/denylist applies on this path — that's a resolveMagnet/resolveInfoHash concept)
@@ -41,7 +40,7 @@ export async function resolveTorrentFile(httpsUrl, opts = {}) {
 
   let parsed;
   try {
-    parsed = await parseTorrent(buffer);
+    parsed = parseTorrentBuffer(buffer);
   } catch (cause) {
     throw new TorrentResolveError(`Failed to parse .torrent file from ${url}`, { cause });
   }
@@ -49,11 +48,11 @@ export async function resolveTorrentFile(httpsUrl, opts = {}) {
   return {
     name: parsed.name,
     infoHash: parsed.infoHash,
-    created: parsed.created ?? null,
+    created: parsed.created,
     length: parsed.length,
-    files: normalizeFiles(parsed.files),
-    private: parsed.private ?? false,
-    trackers: parsed.announce ?? [],
+    files: parsed.files,
+    private: parsed.private,
+    trackers: parsed.announce,
   };
 }
 
