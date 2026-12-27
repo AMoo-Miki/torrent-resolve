@@ -1,26 +1,18 @@
 import { readMagnetOrHash } from './parse-magnet.js';
-import { parseInfoBuffer } from './parse-torrent-buffer.js';
-import { assertValidInfoHash, assertValidTimeoutSeconds } from './validate.js';
+import { assertValidInfoHash, assertValidSignal, assertValidTimeoutSeconds } from './validate.js';
 import { TorrentResolveError, TorrentTimeoutError } from './errors.js';
 import { buildTrackerList, magnetOnlyTrackers } from './trackers.js';
-import { generatePeerId } from './client-identity.js';
 import { getSharedDht } from './shared-dht.js';
 import { PeerDiscovery } from './peer-discovery.js';
-import { fetchMetadataFromPeer, WrongMetadataError } from './metadata-exchange.js';
-import { createConnectionShare } from './connections.js';
-import { PeerQueue } from './peer-queue.js';
+import { fetchMetadataFromPeer } from './metadata-exchange.js';
+import { joinLookup } from './shared-lookup.js';
+import { throwIfAborted, untilAborted, whenAborted } from './abort.js';
 
 const DEFAULT_TIMEOUT_SECONDS = 600; // 10 minutes
-const PEER_TIMEOUT_MS = 8_000;
-// A failed peer is retried after 5s, 10s, 20s, 40s, then once a minute. The ceiling matters
-// because peer addresses are untrusted: a tracker or DHT node can name any host at all, so the
-// retries must never add up to a flood aimed at someone who is not a peer.
-const PEER_RETRY_BASE_MS = 5_000;
-const PEER_RETRY_MAX_MS = 60_000;
 
 /**
  * Real collaborators used in production. Tests pass a fake `deps` object into
- * resolveByInfoHash to exercise the retry/timeout/teardown orchestration below without
+ * resolveByInfoHash to exercise the retry/timeout/teardown orchestration without
  * touching the network, DHT, or any real sockets.
  */
 const defaultDeps = { getSharedDht, PeerDiscovery, fetchMetadataFromPeer };
@@ -50,6 +42,7 @@ const defaultDeps = { getSharedDht, PeerDiscovery, fetchMetadataFromPeer };
  * @property {string} [dhtCacheFile] - optional on-disk DHT routing-table cache path (opt-in; see shared-dht.js)
  * @property {Array<{host: string, port: number}>} [dhtBootstrapNodes] - extra DHT seed nodes
  * @property {string} [userAgent] - overrides client-identity.js's default for tracker HTTP announces
+ * @property {AbortSignal|null} [signal] - cancels the call, which rejects with the signal's reason
  */
 
 /**
@@ -115,6 +108,8 @@ export async function resolveInfoHash(hash, opts) {
 }
 
 /**
+ * One call: checks its options, then waits for the search, which it shares with the other calls that
+ * want the same, until there is an outcome, its own time is up or its own signal is aborted.
  * @param {Object} args
  * @param {string} args.infoHash
  * @param {string[]} args.magnetAnnounce
@@ -125,6 +120,7 @@ export async function resolveInfoHash(hash, opts) {
  */
 export async function resolveByInfoHash({ infoHash, magnetAnnounce, untrustedName, opts }, deps = defaultDeps) {
   const timeoutSeconds = assertValidTimeoutSeconds(opts.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS);
+  const signal = assertValidSignal(opts.signal);
   // Read once: it is needed twice, and not everything that can be iterated can be iterated again.
   const extraTrackers = [...(opts.trackers ?? [])];
   const trackerList = buildTrackerList({
@@ -132,150 +128,80 @@ export async function resolveByInfoHash({ infoHash, magnetAnnounce, untrustedNam
     extraTrackers,
     denylist: opts.denylist ?? [],
   });
+  throwIfAborted(signal);
 
-  const peerId = generatePeerId();
-  const dht = await deps.getSharedDht({
-    dhtCacheFile: opts.dhtCacheFile,
-    dhtBootstrapNodes: opts.dhtBootstrapNodes,
-  });
-  const port = dht.address().port;
+  const dht = await untilAborted(
+    deps.getSharedDht({
+      dhtCacheFile: opts.dhtCacheFile,
+      dhtBootstrapNodes: opts.dhtBootstrapNodes,
+    }),
+    signal,
+  );
+  // It can be aborted after the DHT has started and before this goes on.
+  throwIfAborted(signal);
 
-  const discovery = new deps.PeerDiscovery({
-    dht,
+  const wanted = {
     infoHash,
     trackers: trackerList,
     magnetTrackers: magnetOnlyTrackers(trackerList, extraTrackers),
-    peerId,
-    port,
     userAgent: opts.userAgent,
-  });
-  const controller = new AbortController();
-  const startedAt = Date.now();
-
-  /** @type {(buf: Buffer) => void} */
-  let winResolve;
-  /** @type {Promise<Buffer>} */
-  const winner = new Promise((resolve) => {
-    winResolve = resolve;
-  });
-
-  /** @type {Set<NodeJS.Timeout>} */
-  const retryTimers = new Set();
-
-  const share = createConnectionShare();
-  const queue = new PeerQueue();
-  let asking = false;
-
-  // One request at a time is open at the share, and the queue chooses its peer only once there is a
-  // slot to give, so that the choice is made among all that are waiting by then.
-  const askForSlot = () => {
-    if (asking) {
-      share.look();
-      return;
-    }
-    if (queue.isEmpty) return;
-    asking = true;
-    share
-      .take((hasRoom) => queue.next(hasRoom), controller.signal)
-      .then(
-        ({ chosen, slot }) => {
-          asking = false;
-          tryPeer(chosen, slot);
-          askForSlot();
-        },
-        // Refused only when the lookup is over.
-        () => {},
-      );
+    dht,
   };
+  const torrent = await awaitLookup(wanted, deps, { timeoutSeconds, signal, untrustedName });
 
-  /**
-   * @param {import('./peer-queue.js').QueuedPeer} peer
-   * @param {import('./connections.js').Slot} slot - the fetch's to release: a connection it has to
-   *   leave behind still holds it
-   */
-  const tryPeer = async (peer, slot) => {
-    try {
-      const { host, port } = peer;
-      const buf = await deps.fetchMetadataFromPeer({ host, port }, infoHash, peerId, {
-        signal: controller.signal,
-        timeoutMs: PEER_TIMEOUT_MS,
-        slot,
-        failures: peer.failures,
-      });
-      winResolve(buf);
-    } catch (error) {
-      // Individual peer/connection failures are never fatal to the overall attempt — only
-      // exhausting the timeout budget below is. They are often temporary too: a peer that is
-      // out of slots, or that refuses a second connection from the same address while another
-      // resolve is talking to it, can accept one seconds later. Nothing may name it again, so
-      // without a retry here a small swarm that is briefly busy would leave the rest of the
-      // budget idle. A peer that hands over the wrong metadata is the exception: it would only
-      // send it again.
-      if (controller.signal.aborted) return;
-      if (error instanceof WrongMetadataError) queue.useless(peer);
-      else retryLater(peer);
-    }
-  };
-
-  /** @param {import('./peer-queue.js').QueuedPeer} peer */
-  const retryLater = (peer) => {
-    const delayMs = Math.min(PEER_RETRY_BASE_MS * 2 ** (queue.failed(peer) - 1), PEER_RETRY_MAX_MS);
-    const timer = setTimeout(() => {
-      retryTimers.delete(timer);
-      queue.retry(peer);
-      askForSlot();
-    }, delayMs);
-    retryTimers.add(timer);
-  };
-
-  discovery.on('peer', (peer, source) => {
-    if (queue.add(peer, source)) askForSlot();
-  });
-  // Tracker warnings (bad/unreachable tracker) are informational only — never abort the attempt.
-  discovery.on('warning', () => {});
-
-  discovery.start();
-
-  let timeoutId;
-  const timeoutPromise = new Promise((_resolve, reject) => {
-    timeoutId = setTimeout(() => {
-      reject(
-        new TorrentTimeoutError(`Timed out after ${timeoutSeconds}s resolving infoHash ${infoHash}`, {
-          infoHash,
-          name: untrustedName,
-          elapsedMs: Date.now() - startedAt,
-        }),
-      );
-    }, timeoutSeconds * 1000);
-  });
-
-  let resultBuf;
-  try {
-    resultBuf = await Promise.race([winner, timeoutPromise]);
-  } finally {
-    clearTimeout(timeoutId);
-    // Before the abort: the slots it frees must not go to this lookup's own waiting peers.
-    share.end();
-    controller.abort();
-    for (const timer of retryTimers) clearTimeout(timer);
-    retryTimers.clear();
-    discovery.destroy();
-  }
-
-  let parsedResult;
-  try {
-    parsedResult = parseInfoBuffer(resultBuf);
-  } catch (cause) {
-    // The bytes match the infohash, so every peer would send the same ones.
-    throw new TorrentResolveError(`The metadata for ${infoHash} is not a valid torrent`, { cause });
-  }
   return {
-    name: parsedResult.name,
+    name: torrent.name,
     // The one asked for, which the bytes were checked against.
     infoHash,
-    length: parsedResult.length,
-    files: parsedResult.files,
-    private: parsedResult.private,
+    length: torrent.length,
+    // Copies, so that what one caller changes, no other sees.
+    files: torrent.files.map((file) => ({ ...file })),
+    private: torrent.private,
     trackers: trackerList,
   };
+}
+
+/**
+ * Waits for a search as one call of it. The call leaves the search when its time is up or it is
+ * cancelled, and keeps no timer and no listener once it has an outcome.
+ * @param {import('./shared-lookup.js').Wanted} wanted
+ * @param {typeof defaultDeps} deps
+ * @param {{ timeoutSeconds: number, signal: AbortSignal|null, untrustedName: string|null }} call
+ * @returns {Promise<import('./parse-torrent-buffer.js').ParsedTorrent>}
+ */
+function awaitLookup(wanted, deps, { timeoutSeconds, signal, untrustedName }) {
+  const { infoHash } = wanted;
+  return new Promise((resolve, reject) => {
+    const startedAt = Date.now();
+    /** @type {NodeJS.Timeout|undefined} */
+    let timer;
+    let stopListening = () => {};
+    const done = () => {
+      clearTimeout(timer);
+      stopListening();
+    };
+
+    const leave = joinLookup(wanted, deps, {
+      resolve: (torrent) => {
+        done();
+        resolve(torrent);
+      },
+      reject: (cause) => {
+        done();
+        reject(new TorrentResolveError(`The metadata for ${infoHash} is not a valid torrent`, { cause }));
+      },
+    });
+    const giveUp = (/** @type {unknown} */ reason) => {
+      done();
+      leave();
+      reject(reason);
+    };
+
+    timer = setTimeout(() => {
+      const message = `Timed out after ${timeoutSeconds}s resolving infoHash ${infoHash}`;
+      const elapsedMs = Date.now() - startedAt;
+      giveUp(new TorrentTimeoutError(message, { infoHash, name: untrustedName, elapsedMs }));
+    }, timeoutSeconds * 1000);
+    stopListening = whenAborted(signal, giveUp);
+  });
 }

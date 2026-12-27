@@ -587,6 +587,33 @@ test('a slot freed by a lookup that ends does not go to its own waiting peers', 
   );
 });
 
+test("a lookup that ends takes no other lookup's connection for its own waiting peers", async (t) => {
+  const advance = mockClock(t);
+  t.after(() => configure({ maxConnections: 1_000 }));
+  const lookup = await startLookup(30);
+  lookup.name('peer');
+  await settle();
+  const share = createConnectionShare();
+  const { signal } = new AbortController();
+  const held = [];
+  for (let i = 0; i < 4; i++) held.push(await takeHost(share, 'full', signal));
+  configure({ maxConnections: 4 });
+  let ended = 0;
+  for (const slot of held)
+    slot.lateAfter(0, () => {
+      ended += 1;
+      slot.release();
+    });
+  lookup.name('full');
+  await settle();
+  // Its own connection closes, and four are left, as many as may be open.
+  advance(30_000);
+  await settle();
+  assert.equal(lookup.outcome.state, 'rejected');
+  for (const slot of held) slot.release();
+  assert.equal(ended, 0);
+});
+
 test('peers that waited for a full limit do not all start at once when it frees up', async (t) => {
   const advance = mockClock(t);
   t.after(() => configure({ maxConnections: 1_000 }));

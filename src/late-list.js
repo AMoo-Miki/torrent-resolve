@@ -10,16 +10,26 @@
  * @property {number|undefined} since - on the monotonic clock, set while the thing is late
  */
 
-/** @template T */
+/**
+ * @template T
+ * @template G
+ */
 export class LateList {
   /** @type {Map<T, Limit>} */
   #limits = new Map();
   /** @type {T[]} those that are late, the longest first */
   #late = [];
+  /** @type {Map<G, T[]>} the same by group, so that one group can be looked through without the rest */
+  #lateIn = new Map();
+  #groupOf;
   #onLate;
 
-  /** @param {() => void} onLate - called when something has become late */
-  constructor(onLate) {
+  /**
+   * @param {(item: T) => G} groupOf
+   * @param {(item: T) => void} onLate - called with what has become late
+   */
+  constructor(groupOf, onLate) {
+    this.#groupOf = groupOf;
     this.#onLate = onLate;
   }
 
@@ -28,9 +38,19 @@ export class LateList {
     return this.#limits.size;
   }
 
+  /** @param {T} item @returns {boolean} */
+  isLate(item) {
+    return this.#limits.get(item)?.since !== undefined;
+  }
+
   /** @returns {readonly T[]} those that are late, the longest first */
   get longestFirst() {
     return this.#late;
+  }
+
+  /** @param {G} group @returns {readonly T[]} those of the group that are late, the longest first */
+  longestFirstIn(group) {
+    return this.#lateIn.get(group) ?? [];
   }
 
   /**
@@ -76,26 +96,37 @@ export class LateList {
   /** @param {T} item @param {Limit} limit @param {number} since */
   #becomeLate(item, limit, since) {
     this.#enter(item, limit, since);
-    this.#onLate();
+    this.#onLate(item);
   }
 
   /** @param {T} item @param {Limit} limit @param {number} since */
   #enter(item, limit, since) {
     limit.since = since;
+    const group = this.#groupOf(item);
+    const inGroup = this.#lateIn.get(group) ?? [];
+    this.#lateIn.set(group, inGroup);
+    for (const list of [this.#late, inGroup]) list.splice(this.#placeIn(list, since), 0, item);
+  }
+
+  /** @param {T[]} list @param {number} since @returns {number} behind those that are late as long */
+  #placeIn(list, since) {
     let low = 0;
-    let high = this.#late.length;
+    let high = list.length;
     while (low < high) {
       const middle = (low + high) >> 1;
-      if (/** @type {number} */ (this.#limits.get(this.#late[middle])?.since) <= since) low = middle + 1;
+      if (/** @type {number} */ (this.#limits.get(list[middle])?.since) <= since) low = middle + 1;
       else high = middle;
     }
-    this.#late.splice(low, 0, item);
+    return low;
   }
 
   /** @param {T} item @param {Limit} limit */
   #leave(item, limit) {
     if (limit.since === undefined) return;
     limit.since = undefined;
-    this.#late.splice(this.#late.indexOf(item), 1);
+    const group = this.#groupOf(item);
+    const inGroup = /** @type {T[]} */ (this.#lateIn.get(group));
+    for (const list of [this.#late, inGroup]) list.splice(list.indexOf(item), 1);
+    if (inGroup.length === 0) this.#lateIn.delete(group);
   }
 }

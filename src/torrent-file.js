@@ -1,7 +1,8 @@
 import { parseTorrentBuffer } from './parse-torrent-buffer.js';
-import { assertHttpsUrl } from './validate.js';
+import { assertHttpsUrl, assertValidSignal } from './validate.js';
 import { TorrentResolveError } from './errors.js';
 import { USER_AGENT } from './client-identity.js';
+import { throwIfAborted, untilAborted, whenAborted } from './abort.js';
 
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024; // 4 MB — real-world .torrent files are near-always <1MB
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
@@ -25,17 +26,20 @@ const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
  * @param {string} [opts.userAgent]
  * @param {number} [opts.maxBytes]
  * @param {number} [opts.fetchTimeoutMs]
+ * @param {AbortSignal|null} [opts.signal] - cancels the call, which rejects with the signal's reason
  * @returns {Promise<TorrentFileInfo>}
  */
 export async function resolveTorrentFile(httpsUrl, opts = {}) {
   const url = assertHttpsUrl(httpsUrl);
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
   const userAgent = opts.userAgent ?? USER_AGENT;
+  const signal = assertValidSignal(opts.signal);
 
   const buffer = await downloadWithSizeCap(url, {
     userAgent,
     maxBytes,
     timeoutMs: opts.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
+    signal,
   });
 
   let parsed;
@@ -57,15 +61,47 @@ export async function resolveTorrentFile(httpsUrl, opts = {}) {
 }
 
 /**
+ * Downloads within a time limit, and stops when the caller's signal is aborted.
  * @param {URL} url
- * @param {{ userAgent: string, maxBytes: number, timeoutMs: number }} opts
+ * @param {{ userAgent: string, maxBytes: number, timeoutMs: number, signal: AbortSignal|null }} opts
  * @returns {Promise<Buffer>}
  */
-async function downloadWithSizeCap(url, { userAgent, maxBytes, timeoutMs }) {
+async function downloadWithSizeCap(url, { userAgent, maxBytes, timeoutMs, signal }) {
+  let timeout;
+  try {
+    // Refuses a bad limit, and its timer does not keep the program alive.
+    timeout = AbortSignal.timeout(timeoutMs);
+  } catch (cause) {
+    throw new TorrentResolveError(`Failed to fetch ${url}`, { cause });
+  }
+  throwIfAborted(signal);
+
+  // `fetch` takes no signal but a native one of its own realm, so it is given one that both abort.
+  const controller = new AbortController();
+  const timedOut = () => controller.abort(timeout.reason);
+  timeout.addEventListener('abort', timedOut, { once: true });
+  const stopListening = whenAborted(signal, () => controller.abort());
+  try {
+    // The reason is taken from the caller's signal: the error of `fetch` can be another.
+    return await untilAborted(download(url, { userAgent, maxBytes, signal: controller.signal }), signal);
+  } finally {
+    stopListening();
+    timeout.removeEventListener('abort', timedOut);
+    // Closes the connection of a response that was refused with its body unread.
+    controller.abort();
+  }
+}
+
+/**
+ * @param {URL} url
+ * @param {{ userAgent: string, maxBytes: number, signal: AbortSignal }} opts
+ * @returns {Promise<Buffer>}
+ */
+async function download(url, { userAgent, maxBytes, signal }) {
   let response;
   try {
     response = await fetch(url, {
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
       headers: { 'User-Agent': userAgent },
       redirect: 'follow',
     });

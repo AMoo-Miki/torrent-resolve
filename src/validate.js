@@ -66,3 +66,21 @@ export function assertValidTimeoutSeconds(value) {
   }
   return value;
 }
+
+/**
+ * Validates an optional AbortSignal by what it can do and not by its class, so that one of another
+ * realm or a polyfill is accepted.
+ * @param {any} value
+ * @returns {AbortSignal|null} null if there is none
+ */
+export function assertValidSignal(value) {
+  if (value === undefined || value === null) return null;
+  if (
+    typeof value.aborted !== 'boolean' ||
+    typeof value.addEventListener !== 'function' ||
+    typeof value.removeEventListener !== 'function'
+  ) {
+    throw new TorrentResolveError(`Invalid signal: expected an AbortSignal, got ${typeof value}`);
+  }
+  return value;
+}

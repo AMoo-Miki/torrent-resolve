@@ -184,6 +184,11 @@ export class PeerQueue {
     return peer;
   }
 
+  /** @param {string} hostKey @returns {boolean} whether a peer on that host waits, found without a search */
+  waitsFor(hostKey) {
+    return this.#waitingPerHost.has(hostKey);
+  }
+
   /**
    * The try failed, and the peer may be tried again.
    * @param {QueuedPeer} peer - as `next` gave it

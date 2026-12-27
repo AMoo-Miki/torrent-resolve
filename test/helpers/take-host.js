@@ -9,5 +9,5 @@ import { hostKey } from '../../src/connections.js';
 export function takeHost(share, host, signal) {
   const key = hostKey(host);
   const choose = (hasRoom) => (hasRoom(key) ? { hostKey: key } : null);
-  return share.take(choose, signal).then(({ slot }) => slot);
+  return share.take(choose, signal, (host) => host === key).then(({ slot }) => slot);
 }

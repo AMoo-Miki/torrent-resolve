@@ -1,5 +1,6 @@
 import net from 'node:net';
 import { TorrentResolveError } from './errors.js';
+import { ChangedHosts } from './changed-hosts.js';
 import { LateList } from './late-list.js';
 
 /**
@@ -30,8 +31,14 @@ let openSlots = 0;
 const slotsPerHost = new Map();
 /** @type {Set<ConnectionShare>} shares with a request waiting, the next in turn first */
 const waitingShares = new Set();
-/** @type {LateList<Connection>} */
-const lateConnections = new LateList(() => giveOutSlots());
+/** @type {LateList<Connection, ConnectionShare>} */
+const lateConnections = new LateList(
+  (connection) => connection.share,
+  (connection) => {
+    searchAgainFor(connection.hostKey);
+    giveOutSlots();
+  },
+);
 // Set while a connection is being ended, whose place must go to the peer it is ended for.
 let ending = false;
 // Counts the times a connection got further, to tell which of two got somewhere first.
@@ -53,6 +60,7 @@ let advances = 0;
 /**
  * @typedef {Object} Request
  * @property {(hasRoom: HasRoom) => ({ hostKey: string }|null)} choose
+ * @property {(hostKey: string) => boolean} waitsFor
  * @property {AbortSignal} signal
  * @property {(given: { chosen: any, slot: Slot }) => void} resolve
  * @property {(reason: Error) => void} reject
@@ -128,6 +136,8 @@ class Connection {
     if (left === 0) slotsPerHost.delete(this.hostKey);
     else slotsPerHost.set(this.hostKey, left);
     this.share.closed(this);
+    this.share.noteLastOne();
+    if (left === MAX_PER_HOST - 1) searchAgainFor(this.hostKey);
     giveOutSlots();
   };
 
@@ -142,7 +152,7 @@ class Connection {
     this.bytes = bytes;
     advances += 1;
     this.advancedAt = advances;
-    // The one it passed may now be ended, if it is late and someone waits.
+    // The one it passed may now be ended, if someone waits.
     if (this.share.overtakes(this)) giveOutSlots();
   };
 }
@@ -161,6 +171,11 @@ class ConnectionShare {
   #ended = false;
   /** @type {Set<Request>} in the order they came */
   #waiting = new Set();
+  // What to search again for: something that waits for a host with room, a connection of its own to
+  // end, or one of any lookup.
+  #room = new ChangedHosts();
+  #ownToEnd = new ChangedHosts();
+  #anyToEnd = new ChangedHosts();
   // One abort listener per signal, however many requests wait on it: adding a listener to a
   // signal costs time in proportion to the listeners it already has.
   /** @type {Map<AbortSignal, { requests: Set<Request>, onAbort: () => void }>} */
@@ -172,16 +187,19 @@ class ConnectionShare {
    * @param {(hasRoom: HasRoom) => (T|null)} choose - called whenever a slot can be given; returns what
    *   to connect to, on a host that has room, or null if there is nothing for now
    * @param {AbortSignal} signal
+   * @param {(hostKey: string) => boolean} [waitsFor] - whether `choose` has anything on that host. It is
+   *   asked often, for one host after another, so it must not search for the answer
    * @returns {Promise<{ chosen: T, slot: Slot }>}
    */
-  take(choose, signal) {
+  take(choose, signal, waitsFor = () => true) {
     return new Promise((resolve, reject) => {
       if (this.#ended || signal.aborted) {
         reject(new Error('no connection slot: the lookup is over'));
         return;
       }
-      const request = { choose, signal, resolve, reject };
+      const request = { choose, waitsFor, signal, resolve, reject };
       this.#waiting.add(request);
+      this.#searchAll();
       this.#watch(request);
       waitingShares.add(this);
       this.#keepPaceTimer();
@@ -192,8 +210,11 @@ class ConnectionShare {
   /**
    * Says that there may be something new to choose. That gives other shares nothing to choose, so they
    * are not asked: it is called for every peer a stranger names.
+   * @param {string} [host] - what the new one's host is counted under, if there is only one
    */
-  look() {
+  look(host) {
+    if (host === undefined) this.#searchAll();
+    else this.searchAgainFor(host);
     do {
       while (openSlots < maxConnections && this.#waiting.size > 0 && this.grantNext()) {
         // each turn of the loop gives one slot
@@ -212,8 +233,10 @@ class ConnectionShare {
    * @returns {boolean} whether a slot was given
    */
   grantNext() {
-    if (!this.#mayHoldMore(openSlots) || this.#pace.wait() > 0) return false;
-    return this.#grant(hasRoom);
+    if (!this.#mayHoldMore(openSlots) || this.#pace.wait() > 0 || !this.#mayFindRoom()) return false;
+    if (this.#grant(hasRoom)) return true;
+    this.#room.foundNothing();
+    return false;
   }
 
   /**
@@ -222,39 +245,78 @@ class ConnectionShare {
    * @returns {boolean} whether a slot was given
    */
   exchange() {
-    const late = lateConnections.longestFirst;
-    if (late.length === 0 || this.#waiting.size === 0 || this.#pace.wait() > 0) return false;
+    if (this.#waiting.size === 0 || this.#pace.wait() > 0) return false;
     // Ending one of its own changes neither its count nor the program's, so what is kept for small
     // lookups does not matter.
     const ownAllowed = openSlots <= maxConnections && this.#held <= this.#most();
     const othersAllowed = openSlots <= maxConnections && this.#mayHoldMore(openSlots - 1);
     if (!ownAllowed && !othersAllowed) return false;
-    // Ending a connection makes room only on a host that is full, so all the others come to the same
-    // question, which is asked once.
-    /** @type {Set<string|undefined>} */
-    const asked = new Set();
+    // Whoever may end one of another lookup's may also end its own.
+    const toEnd = othersAllowed ? this.#anyToEnd : this.#ownToEnd;
+    if (!toEnd.areWorthSearching((host) => this.#waitsFor(host))) return false;
+    const late = othersAllowed ? lateConnections.longestFirst : lateConnections.longestFirstIn(this);
+    let mayFindRoom = this.#mayFindRoom();
     for (const connection of late) {
-      const allowed = connection.share === this ? ownAllowed : othersAllowed;
-      if (!allowed || connection.share.spares(connection)) continue;
-      const fullHost = hasRoom(connection.hostKey) ? undefined : connection.hostKey;
-      if (asked.has(fullHost)) continue;
-      asked.add(fullHost);
-      const hasRoomWithout = (/** @type {string} */ key) => key === fullHost || hasRoom(key);
-      if (this.#grant(hasRoomWithout, () => end(connection))) return true;
+      if (connection.share.spares(connection)) continue;
+      const { hostKey: host } = connection;
+      const isFull = !hasRoom(host);
+      const makeRoom = () => end(connection);
+      if (mayFindRoom) {
+        if (this.#grant((key) => (isFull && key === host) || hasRoom(key), makeRoom)) return true;
+        this.#room.foundNothing();
+        mayFindRoom = false;
+      } else if (isFull && this.#waitsFor(host) && this.#grant((key) => key === host, makeRoom)) {
+        // Where nothing waits for a host with room, only a connection on a full one can help.
+        return true;
+      }
     }
+    // If something waits for a host with room, any connection that becomes late can give it its place.
+    if (mayFindRoom) return false;
+    this.#ownToEnd.foundNothing();
+    if (othersAllowed) this.#anyToEnd.foundNothing();
+    return false;
+  }
+
+  /**
+   * A search that found nothing may now find something for what waits for this host.
+   * @param {string} host
+   */
+  searchAgainFor(host) {
+    this.#room.note(host);
+    this.#ownToEnd.note(host);
+    this.#anyToEnd.note(host);
+  }
+
+  #searchAll() {
+    this.#room.noteAll();
+    this.#ownToEnd.noteAll();
+    this.#anyToEnd.noteAll();
+  }
+
+  /** @returns {boolean} false if it is known that nothing waits for a host with room */
+  #mayFindRoom() {
+    return this.#room.areWorthSearching((host) => hasRoom(host) && this.#waitsFor(host));
+  }
+
+  /** @param {string} host @returns {boolean} */
+  #waitsFor(host) {
+    for (const request of this.#waiting) if (request.waitsFor(host)) return true;
     return false;
   }
 
   /**
    * @param {Connection} connection - one that has just received more
-   * @returns {boolean} whether it has passed the one that was furthest ahead
+   * @returns {boolean} whether it has passed the one that was furthest ahead, which is late and may now
+   *   be ended
    */
   overtakes(connection) {
     this.#advanced.add(connection);
     const before = this.#furthest;
     if (before && connection.bytes <= before.bytes) return false;
     this.#furthest = connection;
-    return before !== undefined && before !== connection;
+    if (before === undefined || before === connection || !lateConnections.isLate(before)) return false;
+    searchAgainFor(before.hostKey);
+    return true;
   }
 
   /** @param {Connection} connection @returns {boolean} whether it must not be ended for being slow */
@@ -274,6 +336,11 @@ class ConnectionShare {
       const ahead = !best || other.bytes > best.bytes;
       if (ahead || (other.bytes === best.bytes && other.advancedAt < best.advancedAt)) this.#furthest = other;
     }
+  }
+
+  /** The one furthest ahead is spared no longer once it is the only one left. */
+  noteLastOne() {
+    if (this.#held === 1 && this.#furthest) searchAgainFor(this.#furthest.hostKey);
   }
 
   /**
@@ -378,6 +445,11 @@ export function createConnectionShare() {
 
 /** @type {HasRoom} */
 const hasRoom = (key) => (slotsPerHost.get(key) ?? 0) < MAX_PER_HOST;
+
+/** @param {string} host - for which a lookup that waits may now find a connection to end */
+function searchAgainFor(host) {
+  for (const share of waitingShares) share.searchAgainFor(host);
+}
 
 function giveOutSlots() {
   if (ending) return;
