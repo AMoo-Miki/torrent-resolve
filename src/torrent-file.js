@@ -2,6 +2,7 @@ import { parseTorrentBuffer } from './parse-torrent-buffer.js';
 import { assertHttpsUrl, assertValidSignal } from './validate.js';
 import { TorrentResolveError } from './errors.js';
 import { USER_AGENT } from './client-identity.js';
+import { isRedirect, redirectTarget } from './redirects.js';
 import { throwIfAborted, untilAborted, whenAborted } from './abort.js';
 
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024; // 4 MB — real-world .torrent files are near-always <1MB
@@ -97,6 +98,26 @@ async function downloadWithSizeCap(url, { userAgent, maxBytes, timeoutMs, signal
 }
 
 /**
+ * Follows redirects as `fetch` does, but only to `https:`. What is downloaded can't be checked against
+ * anything, so whoever could change it on the way could pass off another torrent.
+ * @param {URL} first
+ * @param {{ userAgent: string, signal: AbortSignal }} opts
+ * @returns {Promise<Response>} the first reply that is not a redirect
+ */
+async function fetchFollowing(first, { userAgent, signal }) {
+  let url = first;
+  for (let redirects = 0; ; redirects += 1) {
+    const response = await fetch(url, { signal, headers: { 'User-Agent': userAgent }, redirect: 'manual' });
+    const location = response.headers.get('location');
+    if (!isRedirect(response.status, location)) return response;
+
+    await response.body?.cancel().catch(() => {});
+    url = redirectTarget(location, url, redirects);
+    if (url.protocol !== 'https:') throw new Error(`redirected to ${url.protocol}, and only https: is followed`);
+  }
+}
+
+/**
  * @param {URL} url
  * @param {{ userAgent: string, maxBytes: number, signal: AbortSignal }} opts
  * @returns {Promise<Buffer>}
@@ -104,11 +125,7 @@ async function downloadWithSizeCap(url, { userAgent, maxBytes, timeoutMs, signal
 async function download(url, { userAgent, maxBytes, signal }) {
   let response;
   try {
-    response = await fetch(url, {
-      signal,
-      headers: { 'User-Agent': userAgent },
-      redirect: 'follow',
-    });
+    response = await fetchFollowing(url, { userAgent, signal });
   } catch (cause) {
     throw new TorrentResolveError(`Failed to fetch ${url}`, { cause });
   }

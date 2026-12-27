@@ -2,6 +2,7 @@ import net from 'node:net';
 import { findKeys, isList, items, readBytes, readInteger, scan } from '../bencode.js';
 import { ipv6Groups } from '../connections.js';
 import { TorrentResolveError } from '../errors.js';
+import { isRedirect, redirectTarget } from '../redirects.js';
 import { percentEncodeBytes } from './url-encode.js';
 import { decodeCompactPeers4, decodeCompactPeers6, MAX_PEERS_PER_REPLY, startOfRun } from './compact-peers.js';
 import { trackerText } from './tracker-text.js';
@@ -11,9 +12,6 @@ import { get, readBody, ReplyTooLargeError } from './http-request.js';
 import { readRetryAfter, readRetryIn } from './retry-hints.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
-// As many as `fetch` itself follows.
-const MAX_REDIRECTS = 20;
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 // A tracker response is a small bencoded dict; nothing legitimate approaches this. Caps the
 // amount of untrusted data buffered into memory from a server we don't control.
@@ -170,14 +168,10 @@ async function getFollowing(requestUrl, first, opts) {
   for (let redirects = 0; ; redirects += 1) {
     const response = await get(url, { found: host.found, userAgent: opts.userAgent, signal: opts.signal });
     const { location } = response.headers;
-    if (!REDIRECT_STATUSES.has(Number(response.statusCode)) || location === undefined) {
-      return { response, local: stayed && host.local };
-    }
+    if (!isRedirect(response.statusCode, location)) return { response, local: stayed && host.local };
 
     response.destroy();
-    if (redirects === MAX_REDIRECTS) throw new Error(`more than ${MAX_REDIRECTS} redirects`);
-    // Headers arrive with one character for each byte.
-    url = new URL(Buffer.from(location, 'latin1').toString('utf8'), url);
+    url = redirectTarget(location, url, redirects);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
       throw new Error(`redirected to an unsupported protocol: ${url.protocol}`);
     }
