@@ -10,6 +10,9 @@ import { runSource } from './helpers/run-child.js';
 const V4 = { address: '10.0.0.1', family: 4 };
 const V6 = { address: '2001:db8::1', family: 6 };
 
+/** What `lookUp` gives for one of `all` the addresses of a name. */
+const answerOf = (/** @type {object} */ one, /** @type {object[]} */ all = [one]) => ({ ...one, all });
+
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 /** A `lookup` that answers only when the test says so. */
@@ -53,10 +56,10 @@ test('ten who ask for one name share a lookup, and the answer is used for 5 minu
   assert.deepEqual(fake.calls[0].options, { all: true });
   fake.calls[0].answer();
   await flush();
-  for (const outcome of ten) assert.deepEqual(outcome.value, V4);
+  for (const outcome of ten) assert.deepEqual(outcome.value, answerOf(V4));
 
   advance(4 * 60_000 + 59_000);
-  assert.deepEqual(await fake.names.lookUp('TRACKER.example', { owner }), V4);
+  assert.deepEqual(await fake.names.lookUp('TRACKER.example', { owner }), answerOf(V4));
   assert.equal(fake.calls.length, 1);
   advance(2_000);
   ask(fake, owner, ['tracker.example']);
@@ -117,9 +120,9 @@ test('a failure after exactly 5 seconds is not remembered', async (t) => {
 
 test('an IPv4 address is taken before an IPv6 one, and no address at all is a failure', async () => {
   for (const [found, expected] of [
-    [[V4, V6], V4],
-    [[V6, V4], V4],
-    [[V6], V6],
+    [[V4, V6], answerOf(V4, [V4, V6])],
+    [[V6, V4], answerOf(V4, [V6, V4])],
+    [[V6], answerOf(V6)],
   ]) {
     const fake = fakeLookup();
     const answer = fake.names.lookUp('dual.example');
@@ -131,6 +134,25 @@ test('an IPv4 address is taken before an IPv6 one, and no address at all is a fa
   fake.calls[0].answer([]);
   await assert.rejects(answer, /Failed to look up empty\.example/);
 });
+
+const v6 = (/** @type {number} */ count) =>
+  Array.from({ length: count }, (_unused, i) => ({ address: `2001:db8::${i + 1}`, family: 6 }));
+
+for (const [name, given, kept] of /** @type {Array<[string, object[], object[]]>} */ ([
+  ['of more than 10 addresses the first 10 are kept, in the order given', v6(12), v6(10)],
+  ['an IPv4 address after the tenth takes the place of the tenth', [...v6(12), V4], [...v6(9), V4]],
+  ['an IPv4 address that is the tenth stays where it is', [...v6(9), V4, ...v6(2)], [...v6(9), V4]],
+])) {
+  test(`${name}, and remembered with the answer`, async () => {
+    const fake = fakeLookup();
+    const answer = fake.names.lookUp('many.example');
+    fake.calls[0].answer(given);
+    const expected = answerOf(given.includes(V4) ? V4 : v6(1)[0], kept);
+    assert.deepEqual(await answer, expected);
+    assert.deepEqual(await fake.names.lookUp('many.example'), expected);
+    assert.equal(fake.calls.length, 1);
+  });
+}
 
 test('a lookup that throws at once is a failure like any other, and gives its place back', async () => {
   let calls = 0;
@@ -144,9 +166,9 @@ test('a lookup that throws at once is a failure like any other, and gives its pl
 
 test('an IP address is returned at once, with and without brackets', async () => {
   const fake = fakeLookup();
-  assert.deepEqual(await fake.names.lookUp('127.0.0.1'), { address: '127.0.0.1', family: 4 });
-  assert.deepEqual(await fake.names.lookUp('::1'), { address: '::1', family: 6 });
-  assert.deepEqual(await fake.names.lookUp('[2001:DB8::1]'), { address: '2001:DB8::1', family: 6 });
+  assert.deepEqual(await fake.names.lookUp('127.0.0.1'), answerOf({ address: '127.0.0.1', family: 4 }));
+  assert.deepEqual(await fake.names.lookUp('::1'), answerOf({ address: '::1', family: 6 }));
+  assert.deepEqual(await fake.names.lookUp('[2001:DB8::1]'), answerOf({ address: '2001:DB8::1', family: 6 }));
   assert.equal(fake.calls.length, 0);
 });
 
@@ -246,7 +268,7 @@ test('a name that two owners wait for is looked up once, and leaves both lines',
   for (const call of fake.calls) call.answer();
   await flush();
   assert.equal(fake.calls.length, 4);
-  for (const outcome of shared) assert.deepEqual(outcome.value, V4);
+  for (const outcome of shared) assert.deepEqual(outcome.value, answerOf(V4));
   assert.equal(fake.names.idle, true);
 });
 
@@ -293,7 +315,7 @@ test('a caller waits 5 seconds for a lookup that runs, and as long as it takes f
   fake.calls[3].answer();
   await flush();
   assert.equal(later[1].state, 'resolved');
-  assert.deepEqual(await fake.names.lookUp('s2'), V4);
+  assert.deepEqual(await fake.names.lookUp('s2'), answerOf(V4));
   assert.equal(fake.calls.length, 4);
   assert.equal(fake.names.idle, true);
 });

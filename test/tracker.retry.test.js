@@ -7,6 +7,7 @@ import bencode from 'bencode';
 import { announceHttp } from '../src/tracker/http-tracker.js';
 import { TrackerClient } from '../src/tracker/index.js';
 import { announceUdp } from '../src/tracker/udp-tracker.js';
+import { mockRequests } from './helpers/fake-requests.js';
 import { startHttpTrackerStub, sendBencoded } from './helpers/http-tracker-stub.js';
 import { mockClock } from './helpers/mock-clock.js';
 import { buildAnnounceResponse, buildConnectResponse, startUdpTrackerStub } from './helpers/udp-tracker-stub.js';
@@ -14,7 +15,7 @@ import { buildAnnounceResponse, buildConnectResponse, startUdpTrackerStub } from
 const INFO_HASH = '08ada5a7a6183aae1e09d831df6748d566095a10';
 const PEER_ID = Buffer.from('-qB5230-000000000001', 'ascii');
 const ANNOUNCE = { infoHash: Buffer.alloc(20, 1), peerId: PEER_ID, port: 6881 };
-const HTTP_URL = 'http://127.0.0.1:1/announce';
+const HTTP_URL = 'http://127.0.0.1:2/announce';
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 
@@ -65,7 +66,7 @@ async function startClient(t, { url = HTTP_URL, random = 0, reannounceIntervalMs
   const timers = countTimers(t);
   t.mock.method(Math, 'random', () => random);
   const tracker = { next: serverError, requests: 0, warnings: 0 };
-  t.mock.method(globalThis, 'fetch', async () => {
+  mockRequests(t, async () => {
     tracker.requests += 1;
     return tracker.next();
   });
@@ -266,7 +267,7 @@ test('after destroy() while waiting for a name, nothing is asked and no timer is
   const timers = countTimers(t);
   const lookups = holdLookups(t);
   const announce = ['udp://d1.test:1', 'http://d2.test:1', 'udp://d3.test:1'];
-  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(''));
+  const fetch = mockRequests(t, async () => new Response(''));
   const client = new TrackerClient({ infoHash: INFO_HASH, peerId: PEER_ID, announce, port: 6881 });
   client.on('warning', () => {});
   client.start();
@@ -285,7 +286,7 @@ test('after destroy() while waiting for a name, nothing is asked and no timer is
 for (const scheme of ['udp', 'http']) {
   test(`a magnet's 60 ${scheme} names that never answer do not hold up the caller's names`, async (t) => {
     const lookups = holdLookups(t);
-    t.mock.method(globalThis, 'fetch', async () => serverError());
+    mockRequests(t, async () => serverError());
     const magnetTrackers = Array.from({ length: 60 }, (_unused, i) => `${scheme}://m${i}.test:1`);
     const client = new TrackerClient({
       infoHash: INFO_HASH,
@@ -338,7 +339,7 @@ test("a magnet's live trackers are asked once the slow name ahead of them has en
       failSlow = () => reject(new Error('no such name'));
     });
   });
-  t.mock.method(globalThis, 'fetch', async (/** @type {any} */ url) => {
+  mockRequests(t, async (/** @type {any} */ url) => {
     asked.push(new URL(url).hostname);
     return answer();
   });
@@ -403,7 +404,7 @@ test('UDP and HTTP announces work with an address and with a name', async () => 
 
 test('an HTTP announce whose name takes too long fails without a fetch', async (t) => {
   const advance = mockClock(t);
-  const fetch = t.mock.method(globalThis, 'fetch', async () => answer());
+  const fetch = mockRequests(t, async () => answer());
   const names = await namesWith(() => new Promise(() => {}));
   const rejected = assert.rejects(
     announceHttp('http://stuck.test/announce', { ...ANNOUNCE, names }),
@@ -415,19 +416,19 @@ test('an HTTP announce whose name takes too long fails without a fetch', async (
 });
 
 test('an HTTP announce whose name cannot be looked up is fetched all the same', async (t) => {
-  const fetch = t.mock.method(globalThis, 'fetch', async () => answer());
+  const fetch = mockRequests(t, async () => answer());
   const names = await namesWith(async () => {
     throw new Error('ENOTFOUND');
   });
   const url = 'http://proxied.test/announce';
   assert.deepEqual(await announceHttp(url, { ...ANNOUNCE, names }), { peers: [], interval: 600 });
   assert.equal(fetch.mock.callCount(), 1);
-  assert.ok(fetch.mock.calls[0].arguments[0].startsWith(`${url}?info_hash=`));
+  assert.ok(fetch.mock.calls[0].arguments[0].href.startsWith(`${url}?info_hash=`));
 });
 
 test('an HTTP announce whose name has failed slowly is not fetched, at first or while that is remembered', async (t) => {
   const advance = mockClock(t);
-  const fetch = t.mock.method(globalThis, 'fetch', async () => answer());
+  const fetch = mockRequests(t, async () => answer());
   /** @type {() => void} */
   let fail = () => {};
   const names = await namesWith(
@@ -453,9 +454,8 @@ const redirect = (location, status = 302) => new Response('moved', { status, hea
 test('an HTTP redirect is followed once its name is known, and fails when that takes too long', async (t) => {
   /** @type {string[]} */
   const fetched = [];
-  const fetch = t.mock.method(globalThis, 'fetch', async (/** @type {string} */ url, /** @type {any} */ init) => {
-    assert.equal(init.redirect, 'manual');
-    assert.equal(init.headers['user-agent'], 'x');
+  const fetch = mockRequests(t, async (/** @type {string} */ url, /** @type {any} */ options) => {
+    assert.equal(options.headers['user-agent'], 'x');
     fetched.push(url);
     return url.startsWith('http://moved.test') ? answer() : redirect('//moved.test/a?b=1');
   });
@@ -481,7 +481,7 @@ test('an HTTP redirect is followed once its name is known, and fails when that t
 });
 
 test("a redirect's name waits its turn within the 15 seconds, and is then not looked up at all", async (t) => {
-  const fetch = t.mock.method(globalThis, 'fetch', async () => redirect('http://waits.test/a'));
+  const fetch = mockRequests(t, async () => redirect('http://waits.test/a'));
   const limit = new AbortController();
   t.mock.method(AbortSignal, 'timeout', () => limit.signal);
   /** @type {string[]} */
@@ -514,7 +514,7 @@ test("a redirect's name waits its turn within the 15 seconds, and is then not lo
 });
 
 test("a redirect's name counts for the same lookup and goes as early as the tracker's own", async (t) => {
-  t.mock.method(globalThis, 'fetch', async (/** @type {string} */ url) =>
+  mockRequests(t, async (/** @type {string} */ url) =>
     url.startsWith('http://moved.test') ? answer() : redirect('http://moved.test/a'),
   );
   /** @type {any[]} */
@@ -542,8 +542,8 @@ test("a redirect's name counts for the same lookup and goes as early as the trac
 
 test('the body of a redirect is not left open', async (t) => {
   let cancelled = 0;
-  t.mock.method(globalThis, 'fetch', async (/** @type {string} */ url) => {
-    if (url.startsWith('http://127.0.0.1:1/moved')) return answer();
+  mockRequests(t, async (/** @type {string} */ url) => {
+    if (url.startsWith('http://127.0.0.1:2/moved')) return answer();
     const body = new ReadableStream({
       cancel() {
         cancelled += 1;
@@ -580,7 +580,7 @@ test('redirects are followed as fetch does: every status, relative ones, 20 at m
 });
 
 test('an HTTP announce aborted while waiting for its name is not fetched', async (t) => {
-  const fetch = t.mock.method(globalThis, 'fetch', async () => answer());
+  const fetch = mockRequests(t, async () => answer());
   const names = await namesWith(() => new Promise(() => {}));
   const controller = new AbortController();
   const rejected = assert.rejects(
@@ -599,7 +599,7 @@ test('the 15 seconds of fetch start after the name is known', async (t) => {
     order.push(`timeout ${ms}`);
     return timeout(ms);
   });
-  t.mock.method(globalThis, 'fetch', async () => answer());
+  mockRequests(t, async () => answer());
   const names = await namesWith(async () => {
     await sleep(20);
     order.push('name known');

@@ -6,6 +6,7 @@ import { percentEncodeBytes } from './url-encode.js';
 import { decodeCompactPeers4, decodeCompactPeers6, MAX_PEERS_PER_REPLY, startOfRun } from './compact-peers.js';
 import { trackerText } from './tracker-text.js';
 import { lookUpTrackerHost, SlowLookupError } from './names.js';
+import { get, readBody, ReplyTooLargeError } from './http-request.js';
 import { readRetryAfter, readRetryIn } from './retry-hints.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -49,25 +50,11 @@ const MAX_ADDRESS_BYTES = 45;
  */
 export async function announceHttp(announceUrl, opts) {
   const requestUrl = buildRequestUrl(announceUrl, opts);
-  await awaitHostName(requestUrl, opts);
+  const host = await findHost(requestUrl, opts);
 
   const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
-
-  let response;
-  try {
-    response = await fetchFollowing(requestUrl, { ...opts, signal });
-  } catch (cause) {
-    throw new TorrentResolveError(`Failed to reach HTTP tracker ${announceUrl}`, { cause });
-  }
-
-  if (response.status !== 200) {
-    await response.body?.cancel().catch(() => {});
-    const error = new TorrentResolveError(`HTTP tracker ${announceUrl} responded with HTTP ${response.status}`);
-    throw Object.assign(error, { retryAfterMs: readRetryAfter(response.headers.get('retry-after')) });
-  }
-
-  const body = await readBodyWithCap(response, announceUrl);
+  const body = await askTracker(announceUrl, requestUrl, host, { ...opts, signal });
 
   try {
     scan(body);
@@ -113,52 +100,92 @@ export async function announceHttp(announceUrl, opts) {
 }
 
 /**
- * Follows redirects as `fetch` does, except that it looks each new host's name up first. Otherwise a
- * tracker could send any number of announces on to names that never answer.
+ * @param {string} announceUrl
  * @param {string} requestUrl
- * @param {HttpAnnounceOpts} opts
- * @returns {Promise<Response>}
+ * @param {import('./http-request.js').Found} found the addresses of the tracker's name
+ * @param {HttpAnnounceOpts & {signal: AbortSignal}} opts
+ * @returns {Promise<Uint8Array>} the body of a reply with status 200
  */
-async function fetchFollowing(requestUrl, opts) {
-  let url = requestUrl;
-  for (let redirects = 0; ; redirects += 1) {
-    const response = await fetch(url, {
-      signal: opts.signal,
-      redirect: 'manual',
-      // An empty User-Agent header is worse than none at all — some trackers treat a blank
-      // value as a bot signal, whereas an absent header just falls back to fetch's own default.
-      headers: opts.userAgent ? { 'user-agent': opts.userAgent } : undefined,
-    });
-    const location = response.headers.get('location');
-    if (!REDIRECT_STATUSES.has(response.status) || location === null) return response;
+async function askTracker(announceUrl, requestUrl, found, opts) {
+  let response;
+  try {
+    response = await getFollowing(requestUrl, found, opts);
+  } catch (cause) {
+    const why = opts.signal.aborted ? opts.signal.reason : cause;
+    throw new TorrentResolveError(`Failed to reach HTTP tracker ${announceUrl}`, { cause: why });
+  }
 
-    await response.body?.cancel().catch(() => {});
-    if (redirects === MAX_REDIRECTS) throw new Error(`more than ${MAX_REDIRECTS} redirects`);
-    // Headers arrive with one character for each byte.
-    const next = new URL(Buffer.from(location, 'latin1').toString('utf8'), url);
-    if (next.protocol !== 'http:' && next.protocol !== 'https:') {
-      throw new Error(`redirected to an unsupported protocol: ${next.protocol}`);
+  try {
+    if (response.statusCode !== 200) {
+      const error = new TorrentResolveError(`HTTP tracker ${announceUrl} responded with HTTP ${response.statusCode}`);
+      throw Object.assign(error, { retryAfterMs: readRetryAfter(response.headers['retry-after'] ?? null) });
     }
-    url = next.href;
-    await awaitHostName(url, opts);
+    return await readReply(response, announceUrl, opts.signal);
+  } finally {
+    response.destroy();
   }
 }
 
 /**
- * `fetch` looks names up itself, on the same thread pool, and offers no way to change that. Looking
- * the name up first means it is rationed and waited for only so long, and the operating system then
- * usually has the answer ready for `fetch`. A lookup that fails quickly does not stop the announce:
- * `fetch` may go through a proxy, which looks names up on a machine that can. One that is slow does,
- * because `fetch` would hold another thread for as long.
+ * @param {import('node:http').IncomingMessage} response
+ * @param {string} announceUrl
+ * @param {AbortSignal} signal
+ */
+async function readReply(response, announceUrl, signal) {
+  try {
+    return await readBody(response, { limit: MAX_RESPONSE_BYTES, signal });
+  } catch (cause) {
+    if (cause instanceof ReplyTooLargeError) {
+      throw new TorrentResolveError(
+        `Refusing to read response from HTTP tracker ${announceUrl}: exceeded ${MAX_RESPONSE_BYTES} byte cap`,
+      );
+    }
+    const why = signal.aborted ? signal.reason : cause;
+    throw new TorrentResolveError(`Failed to read the response from HTTP tracker ${announceUrl}`, { cause: why });
+  }
+}
+
+/**
+ * Follows redirects as `fetch` does, looking each new host's name up first.
+ * @param {string} requestUrl
+ * @param {import('./http-request.js').Found} found
+ * @param {HttpAnnounceOpts & {signal: AbortSignal}} opts
+ * @returns {Promise<import('node:http').IncomingMessage>} the first reply that is not a redirect
+ */
+async function getFollowing(requestUrl, found, opts) {
+  let url = new URL(requestUrl);
+  let addresses = found;
+  for (let redirects = 0; ; redirects += 1) {
+    const response = await get(url, { found: addresses, userAgent: opts.userAgent, signal: opts.signal });
+    const { location } = response.headers;
+    if (!REDIRECT_STATUSES.has(Number(response.statusCode)) || location === undefined) return response;
+
+    response.destroy();
+    if (redirects === MAX_REDIRECTS) throw new Error(`more than ${MAX_REDIRECTS} redirects`);
+    // Headers arrive with one character for each byte.
+    url = new URL(Buffer.from(location, 'latin1').toString('utf8'), url);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new Error(`redirected to an unsupported protocol: ${url.protocol}`);
+    }
+    addresses = await findHost(url.href, opts);
+  }
+}
+
+/**
+ * Looks the name up before the request, so that the lookup is rationed and waited for only so long,
+ * and the request connects to what was found. A lookup that fails quickly does not stop the announce:
+ * it may go through a proxy, which looks names up on a machine that can. One that is slow does.
  * @param {string} requestUrl
  * @param {HttpAnnounceOpts} opts
+ * @returns {Promise<import('./http-request.js').Found>}
  */
-async function awaitHostName(requestUrl, opts) {
-  if (!URL.canParse(requestUrl)) return; // `fetch` says what is wrong with it
+async function findHost(requestUrl, opts) {
+  if (!URL.canParse(requestUrl)) return {}; // the request says what is wrong with it
   try {
-    await lookUpTrackerHost(new URL(requestUrl).hostname, opts);
+    return { answer: await lookUpTrackerHost(new URL(requestUrl).hostname, opts) };
   } catch (error) {
     if (opts.signal?.aborted || error instanceof SlowLookupError) throw error;
+    return { error: /** @type {Error} */ (error) };
   }
 }
 
@@ -186,45 +213,6 @@ function buildRequestUrl(announceUrl, opts) {
   // What follows a "#" is never sent, and a space at the end would become part of the path.
   const base = announceUrl.trim().replace(/#.*/s, '');
   return base + (base.includes('?') ? '&' : '?') + params;
-}
-
-/**
- * @param {Response} response
- * @param {string} announceUrl
- * @returns {Promise<Uint8Array>}
- */
-async function readBodyWithCap(response, announceUrl) {
-  if (!response.body) {
-    throw new TorrentResolveError(`HTTP tracker ${announceUrl} sent an empty response body`);
-  }
-
-  const reader = response.body.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_RESPONSE_BYTES) {
-        await reader.cancel(`exceeded ${MAX_RESPONSE_BYTES} byte cap`).catch(() => {});
-        throw new TorrentResolveError(
-          `Refusing to read response from HTTP tracker ${announceUrl}: exceeded ${MAX_RESPONSE_BYTES} byte cap`,
-        );
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const body = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return body;
 }
 
 /**

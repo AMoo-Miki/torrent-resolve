@@ -21,9 +21,15 @@ const MAX_RUNNING_PER_OWNER = 2;
 // names in magnets cannot hold up those of the callers' own trackers.
 const MAX_REST_RUNNING = 2;
 const MAX_REST_RUNNING_PER_OWNER = 1;
+// The most addresses of one name that are kept: a stranger's name may have thousands.
+const MAX_ADDRESSES = 10;
 
 /** @typedef {{address: string, family: number}} Address */
-/** @typedef {{answer: Address, error?: undefined} | {answer?: undefined, error: TorrentResolveError}} Outcome */
+/**
+ * The address to use where only one can be, and the addresses to try where several can.
+ * @typedef {Address & {all: Address[]}} Answer
+ */
+/** @typedef {{answer: Answer, error?: undefined} | {answer?: undefined, error: TorrentResolveError}} Outcome */
 /** @typedef {{owner: object, startClock: () => void, settle: (outcome: Outcome) => void}} Caller */
 /** @typedef {{running: boolean, callers: Set<Caller>}} Pending */
 /**
@@ -138,13 +144,13 @@ export class TrackerNames {
    * @param {object} [opts.owner] stands for one torrent lookup
    * @param {AbortSignal} [opts.signal]
    * @param {boolean} [opts.first] to go ahead of the names that are not
-   * @returns {Promise<Address>}
+   * @returns {Promise<Answer>}
    */
   async lookUp(hostname, { owner = this, signal, first = false } = {}) {
     if (signal?.aborted) throw new TorrentResolveError('aborted');
     const bare = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
     const family = net.isIP(bare);
-    if (family) return { address: bare, family };
+    if (family) return { address: bare, family, all: [{ address: bare, family }] };
 
     const name = bare.toLowerCase();
     const kept = this._recall(name);
@@ -170,7 +176,7 @@ export class TrackerNames {
    * @param {Pending} pending
    * @param {object} owner
    * @param {AbortSignal} [signal]
-   * @returns {Promise<Address>}
+   * @returns {Promise<Answer>}
    */
   _wait(name, pending, owner, signal) {
     return new Promise((resolve, reject) => {
@@ -249,7 +255,8 @@ export class TrackerNames {
    * IPv4 comes first because a UDP tracker's reply does not say which kind of peer addresses it
    * holds. That follows from the address it was reached on, and most trackers mean IPv4.
    * @param {string} name
-   * @returns {Promise<Address>} the first IPv4 address, or an IPv6 one if there is no IPv4 address
+   * @returns {Promise<Answer>} `address` is the first IPv4 address, or an IPv6 one if there is no IPv4
+   *   address. `all` holds the first addresses in the order the system gave, with `address` among them.
    */
   async _ask(name) {
     const startedAt = performance.now();
@@ -257,7 +264,11 @@ export class TrackerNames {
       const found = await this._lookup(name, { all: true });
       const best = found.find((entry) => entry.family === 4) ?? found[0];
       if (!best) throw new Error('the name has no address');
-      return { address: best.address, family: best.family };
+      const kept = found.slice(0, MAX_ADDRESSES);
+      // The one address that is used where only one can be is always among those to try.
+      if (!kept.includes(best)) kept[MAX_ADDRESSES - 1] = best;
+      const all = kept.map(({ address, family }) => ({ address, family }));
+      return { address: best.address, family: best.family, all };
     } catch (cause) {
       const slow = performance.now() - startedAt > SLOW_FAILURE_MS;
       const Failure = slow ? SlowLookupError : TorrentResolveError;

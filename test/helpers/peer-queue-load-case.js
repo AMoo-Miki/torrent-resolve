@@ -3,9 +3,11 @@
  * running out of memory fails only one test. No request leaves the process.
  */
 import { EventEmitter } from 'node:events';
+import http from 'node:http';
 import { resolveByInfoHash } from '../../src/resolve-magnet.js';
 import { TrackerClient } from '../../src/tracker/index.js';
 import { cpuTime } from './cpu-time.js';
+import { fakeRequest } from './fake-requests.js';
 
 const TRACKERS = 20;
 const PEERS_EACH = 340_000;
@@ -15,7 +17,7 @@ let named = 0;
 /** @type {Map<string, number>} */
 const repliesLeft = new Map();
 
-globalThis.fetch = async (url) => {
+http.request = fakeRequest(async (url) => {
   const { pathname } = new URL(url);
   const left = repliesLeft.get(pathname) ?? PEERS_EACH / PEERS_PER_REPLY;
   if (left === 0) return new Promise(() => {});
@@ -27,7 +29,7 @@ globalThis.fetch = async (url) => {
     peers.writeUInt16BE(6881, i * 6 + 4);
   }
   return new Response(Buffer.concat([Buffer.from(`d8:intervali60e5:peers${peers.length}:`), peers, Buffer.from('e')]));
-};
+});
 
 let heard = 0;
 let longestStall = 0;
@@ -45,7 +47,7 @@ function watchStalls() {
 
 class Discovery extends EventEmitter {
   start() {
-    const announce = Array.from({ length: TRACKERS }, (_unused, i) => `http://127.0.0.1:1/${i}`);
+    const announce = Array.from({ length: TRACKERS }, (_unused, i) => `http://127.0.0.1:2/${i}`);
     const client = new TrackerClient({
       infoHash: 'a'.repeat(40),
       peerId: Buffer.alloc(20),
