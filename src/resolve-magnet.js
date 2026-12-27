@@ -1,6 +1,6 @@
 import { readMagnetOrHash } from './parse-magnet.js';
 import { assertValidInfoHash, assertValidSignal, assertValidTimeoutSeconds } from './validate.js';
-import { TorrentResolveError, TorrentTimeoutError } from './errors.js';
+import { quoteInput, TorrentResolveError, TorrentTimeoutError } from './errors.js';
 import { buildTrackerList, magnetOnlyTrackers } from './trackers.js';
 import { getSharedDht } from './shared-dht.js';
 import { PeerDiscovery } from './peer-discovery.js';
@@ -9,6 +9,8 @@ import { joinLookup } from './shared-lookup.js';
 import { throwIfAborted, untilAborted, whenAborted } from './abort.js';
 
 const DEFAULT_TIMEOUT_SECONDS = 600; // 10 minutes
+// Node ends a longer timer after 1 ms.
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
 
 /**
  * Real collaborators used in production. Tests pass a fake `deps` object into
@@ -70,7 +72,7 @@ export async function resolveMagnetWith(magnetUri, opts = {}, deps = defaultDeps
   try {
     parsed = readMagnetOrHash(magnetUri);
   } catch (cause) {
-    throw new TorrentResolveError(`Invalid magnet URI: ${JSON.stringify(magnetUri)}`, { cause });
+    throw new TorrentResolveError(`Invalid magnet URI: ${quoteInput(magnetUri)}`, { cause });
   }
 
   return resolveByInfoHash(
@@ -197,11 +199,17 @@ function awaitLookup(wanted, deps, { timeoutSeconds, signal, untrustedName }) {
       reject(reason);
     };
 
-    timer = setTimeout(() => {
+    const timedOut = () => {
       const message = `Timed out after ${timeoutSeconds}s resolving infoHash ${infoHash}`;
       const elapsedMs = Date.now() - startedAt;
       giveUp(new TorrentTimeoutError(message, { infoHash, name: untrustedName, elapsedMs }));
-    }, timeoutSeconds * 1000);
+    };
+    /** @param {number} ms */
+    const limit = (ms) => {
+      const part = Math.min(ms, LONGEST_TIMER_MS);
+      timer = setTimeout(() => (ms > part ? limit(ms - part) : timedOut()), part);
+    };
+    limit(timeoutSeconds * 1000);
     stopListening = whenAborted(signal, giveUp);
   });
 }

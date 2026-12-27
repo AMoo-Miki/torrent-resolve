@@ -1,3 +1,15 @@
+// A link is as long as its author likes, and error messages end up in logs.
+const MAX_QUOTED_CHARACTERS = 200;
+
+/**
+ * @param {string} input - what a caller gave
+ * @returns {string} it in quotes, cut short with "…" after them if it is long, for an error message
+ */
+export function quoteInput(input) {
+  const cut = input.length > MAX_QUOTED_CHARACTERS ? '…' : '';
+  return `${JSON.stringify(input.slice(0, MAX_QUOTED_CHARACTERS))}${cut}`;
+}
+
 /** Base error for all failures raised by this library. Always has a `cause` when wrapping another error. */
 export class TorrentResolveError extends Error {
   /**

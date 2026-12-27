@@ -1,10 +1,8 @@
 import { readMagnetOrHash } from './parse-magnet.js';
 import { assertValidInfoHash } from './validate.js';
-import { TorrentResolveError } from './errors.js';
+import { quoteInput, TorrentResolveError } from './errors.js';
 
 const MAGNET_RE = /^(stream-)?magnet:/;
-// A link is as long as its author likes, and error messages end up in logs.
-const MAX_QUOTED_CHARACTERS = 200;
 
 /**
  * @typedef {Object} ParsedMagnet
@@ -49,7 +47,5 @@ export function parseMagnet(uri) {
  * @returns {TorrentResolveError} an error that quotes no more than the start of the link
  */
 function invalidMagnet(uri, options) {
-  const cut = uri.length > MAX_QUOTED_CHARACTERS ? '…' : '';
-  const quoted = JSON.stringify(uri.slice(0, MAX_QUOTED_CHARACTERS));
-  return new TorrentResolveError(`Invalid magnet URI: ${quoted}${cut}`, options);
+  return new TorrentResolveError(`Invalid magnet URI: ${quoteInput(uri)}`, options);
 }

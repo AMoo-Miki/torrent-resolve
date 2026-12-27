@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolve, configure } from '../src/index.js';
+import { resolve, resolveMagnet, configure } from '../src/index.js';
 import { TorrentResolveError } from '../src/errors.js';
 import { buildTorrentFixture } from './helpers/fixtures.js';
 
@@ -58,4 +58,39 @@ test('dispatches a bare 40-hex infohash to resolveInfoHash, without touching the
 test('configure is exported, and rejects what it does not know', () => {
   assert.throws(() => configure({ maxConnection: 5 }), TorrentResolveError);
   configure({});
+});
+
+// A link is as long as its author likes, and error messages end up in logs.
+const MEGABYTE = 'a'.repeat(1024 * 1024);
+
+for (const [name, call] of /** @type {Array<[string, () => Promise<unknown>]>} */ ([
+  ['a bad magnet through resolve', () => resolve(`magnet:?dn=${MEGABYTE}`)],
+  ['a bad magnet through resolveMagnet', () => resolveMagnet(`magnet:?dn=${MEGABYTE}`)],
+  ['an unknown input through resolve', () => resolve(MEGABYTE)],
+])) {
+  test(`${name} of 1 MB gives a short message`, async () => {
+    await assert.rejects(call, (error) => {
+      assert.ok(error instanceof TorrentResolveError);
+      assert.ok(error.message.length < 400, `${error.message.length} characters`);
+      assert.match(error.message, /"…$/);
+      return true;
+    });
+  });
+}
+
+test('a short bad input is quoted whole, in the same words as ever', async () => {
+  const magnet = 'magnet:?dn=a"b';
+  const magnetMessage = { message: 'Invalid magnet URI: "magnet:?dn=a\\"b"' };
+  await assert.rejects(() => resolve(magnet), magnetMessage);
+  await assert.rejects(() => resolveMagnet(magnet), magnetMessage);
+  await assert.rejects(() => resolve('not-a-link'), {
+    message:
+      'Unrecognized input: expected an https:// URL, a magnet: URI, or a 40-character hex infohash, got "not-a-link"',
+  });
+});
+
+test('200 characters are quoted whole, and 201 are cut', async () => {
+  const quoted = async (input) => (await resolve(input).catch((error) => error.message)).split('got ')[1];
+  assert.equal(await quoted('a'.repeat(200)), `"${'a'.repeat(200)}"`);
+  assert.equal(await quoted('a'.repeat(201)), `"${'a'.repeat(200)}"…`);
 });

@@ -3,7 +3,7 @@ import { resolveMagnet, resolveInfoHash } from './resolve-magnet.js';
 import { parseMagnet } from './magnet.js';
 import { shutdownSharedDht } from './shared-dht.js';
 import { configure } from './configure.js';
-import { TorrentResolveError, TorrentTimeoutError } from './errors.js';
+import { quoteInput, TorrentResolveError, TorrentTimeoutError } from './errors.js';
 
 export {
   resolveTorrentFile,
@@ -47,6 +47,6 @@ export async function resolve(input, opts = {}) {
   }
 
   throw new TorrentResolveError(
-    `Unrecognized input: expected an https:// URL, a magnet: URI, or a 40-character hex infohash, got ${JSON.stringify(input)}`,
+    `Unrecognized input: expected an https:// URL, a magnet: URI, or a 40-character hex infohash, got ${quoteInput(input)}`,
   );
 }

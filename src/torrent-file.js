@@ -6,6 +6,9 @@ import { throwIfAborted, untilAborted, whenAborted } from './abort.js';
 
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024; // 4 MB — real-world .torrent files are near-always <1MB
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+// `AbortSignal.timeout` takes up to 2^32 - 1, but aborts after 1 ms if this is passed.
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
+const LONGEST_TAKEN_MS = 2 ** 32 - 1;
 
 /**
  * @typedef {Object} TorrentFileInfo
@@ -70,7 +73,8 @@ async function downloadWithSizeCap(url, { userAgent, maxBytes, timeoutMs, signal
   let timeout;
   try {
     // Refuses a bad limit, and its timer does not keep the program alive.
-    timeout = AbortSignal.timeout(timeoutMs);
+    const isTooLong = Number.isInteger(timeoutMs) && timeoutMs > LONGEST_TIMER_MS && timeoutMs <= LONGEST_TAKEN_MS;
+    timeout = AbortSignal.timeout(isTooLong ? LONGEST_TIMER_MS : timeoutMs);
   } catch (cause) {
     throw new TorrentResolveError(`Failed to fetch ${url}`, { cause });
   }
