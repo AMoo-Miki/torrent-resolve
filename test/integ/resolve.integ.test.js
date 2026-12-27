@@ -8,7 +8,7 @@ import {
   resolveTorrentFile,
   shutdownSharedDht,
 } from '../../src/index.js';
-import { parseMagnet } from '../../src/parse-magnet.js';
+import { readMagnetOrHash } from '../../src/parse-magnet.js';
 import { torrentUrl, magnets } from './fixtures.generated.js';
 
 // Always live — hits the real internet (real DHT + real trackers). No opt-in gate: this whole
@@ -34,7 +34,7 @@ test('resolveMagnet resolves a real, well-known magnet end-to-end', { timeout: 9
   assert.ok(Array.isArray(result.files) && result.files.length > 0);
   assert.equal(result.private, false);
   assert.ok(result.trackers.length > 0);
-  assert.deepEqual(result.trackers, parseMagnet(fixture.uri).announce);
+  assert.deepEqual(result.trackers, readMagnetOrHash(fixture.uri).announce);
 });
 
 test('resolveMagnet resolves a bare xt=-only magnet (no dn, no tr param), given trackers via opts', {
@@ -44,7 +44,7 @@ test('resolveMagnet resolves a bare xt=-only magnet (no dn, no tr param), given 
   // back to []/null inside resolveMagnet. Trackers still come in via opts.trackers (not DHT
   // alone) to keep this fast and reliable, same as every other tracker-assisted test here.
   const fixture = magnets[2];
-  const { announce: trackers } = parseMagnet(fixture.uri);
+  const { announce: trackers } = readMagnetOrHash(fixture.uri);
   const bareUri = `magnet:?xt=urn:btih:${fixture.infoHash}`;
   const result = await resolveMagnet(bareUri, { trackers, timeoutSeconds: 60 });
   assert.equal(result.infoHash, fixture.infoHash);
@@ -66,7 +66,7 @@ test('resolveInfoHash resolves a bare infohash end-to-end, given explicit tracke
   // Unlike resolveMagnet, a bare infohash carries no trackers of its own — reuse a fixture
   // magnet's own tracker list (real, live UDP trackers) rather than hand-maintaining a second one.
   const fixture = magnets[1];
-  const { announce: trackers } = parseMagnet(fixture.uri);
+  const { announce: trackers } = readMagnetOrHash(fixture.uri);
   const result = await resolveInfoHash(fixture.infoHash, { trackers, timeoutSeconds: 60 });
   assert.equal(result.infoHash, fixture.infoHash);
   assert.equal(result.name, fixture.name);

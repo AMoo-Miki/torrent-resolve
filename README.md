@@ -19,7 +19,7 @@ Node 22 or newer. It uses global `fetch`, `AbortSignal.timeout` and `AbortContro
 ## Usage
 
 ```js
-import { resolve, resolveTorrentFile, resolveMagnet, resolveInfoHash, shutdownSharedDht, configure } from 'torrent-resolve'
+import { resolve, resolveTorrentFile, resolveMagnet, resolveInfoHash, parseMagnet, shutdownSharedDht, configure } from 'torrent-resolve'
 
 // An HTTPS .torrent URL. The only input that can give you `created`.
 const a = await resolveTorrentFile('https://example.com/some.torrent')
@@ -37,6 +37,10 @@ const c = await resolveInfoHash('08ada5a7a6183aae1e09d831df6748d566095a10', {
 
 // Takes any of the three and routes it.
 const d = await resolve(input, opts)
+
+// What a magnet says, without looking it up. Synchronous.
+const e = parseMagnet('magnet:?xt=urn:btih:...')
+// { infoHash, trackers, untrustedName }
 
 // Optional. The most peer connections open at once, over the whole program. 1,000 by default.
 configure({ maxConnections: 1000 })
@@ -100,6 +104,26 @@ result is the one that was checked.
 rather than the host you happen to run on. One that starts with a drive letter gets `./` in front,
 as in `./C:/x`, so that on Windows `path.resolve(folder, path)` stays inside the folder.
 
+### Reading a magnet without a lookup
+
+```js
+parseMagnet('magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce')
+```
+```js
+{
+  infoHash: '08ada5a7a6183aae1e09d831df6748d566095a10',
+  trackers: [ 'udp://tracker.opentrackr.org:1337/announce' ],
+  untrustedName: 'Sintel'                      // the dn param, unverified
+}
+```
+
+Nothing is looked up, so `untrustedName` and `trackers` are whatever the author of the link typed:
+don't store or show the name as the torrent's own. `trackers` has every different one in the link,
+while `resolveMagnet` uses at most 100 of them. Don't pass them back as `opts.trackers`: those are
+trusted as your own. Give the link to `resolveMagnet` instead. `parseMagnet` takes `magnet:` and
+`stream-magnet:` links, not a bare infohash, and throws `TorrentResolveError` for one it can't read.
+Like `resolveMagnet`, it skips a parameter whose value has an `=` that isn't written as `%3D`.
+
 ### Options for `resolveMagnet`, `resolveInfoHash` and `resolve`
 
 | option | default | |
@@ -145,8 +169,9 @@ A magnet's `dn` parameter is whatever the person who wrote the link typed, so it
 the returned `name`. The `name` always comes from the `info` dictionary fetched from a peer,
 which `ut_metadata` verifies by SHA-1 against the infohash before handing it over.
 
-`dn` is used in exactly one place: `TorrentTimeoutError.untrustedName`, a best-effort fallback
-attached when resolution times out having found nothing. The property name says what it is.
+`dn` is handed on in only two places, and the property name in both says what it is:
+`TorrentTimeoutError.untrustedName`, a best-effort fallback attached when resolution times out
+having found nothing, and the `untrustedName` that `parseMagnet` returns.
 
 Only v1 (40-hex) infohashes work. v2 and hybrid magnets (`urn:btmh:`) are rejected with an error
 rather than half-handled.

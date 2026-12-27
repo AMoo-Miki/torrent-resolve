@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
 import decodeMagnet from 'magnet-uri';
-import { parseMagnet } from '../../src/parse-magnet.js';
+import { readMagnetOrHash } from '../../src/parse-magnet.js';
 import { SEED, seededRandom } from './bencode-trees.js';
 
 const random = seededRandom(SEED);
@@ -74,7 +74,7 @@ function damage(magnet) {
   return result;
 }
 
-/** What `parseMagnet` gave when it used the package, or null where it threw. @param {string} input */
+/** What `readMagnetOrHash` gave when it used the package, or null where it threw. @param {string} input */
 function parseOld(input) {
   if (!/^(stream-)?magnet:/.test(input)) return null;
   try {
@@ -88,7 +88,7 @@ function parseOld(input) {
 /** @param {string} input */
 function parseNew(input) {
   try {
-    return parseMagnet(input);
+    return readMagnetOrHash(input);
   } catch (error) {
     // Broken percent-encoding is a URIError. Everything else is refused on purpose.
     if (!(error instanceof URIError))

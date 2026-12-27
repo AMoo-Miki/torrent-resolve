@@ -18,7 +18,7 @@ const UNUSED_ENCODED = new Set(['xs', 'as', 'ws', 'kt', 'so']);
  * @param {string} input
  * @returns {ParsedMagnet}
  */
-export function parseMagnet(input) {
+export function readMagnetOrHash(input) {
   if (typeof input === 'string') {
     const uri = INFO_HASH_RE.test(input) ? `magnet:?xt=urn:btih:${input}` : input;
     if (MAGNET_RE.test(uri)) return readMagnet(uri);

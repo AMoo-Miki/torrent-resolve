@@ -1,4 +1,4 @@
-import { parseMagnet } from './parse-magnet.js';
+import { readMagnetOrHash } from './parse-magnet.js';
 import { parseInfoBuffer } from './parse-torrent-buffer.js';
 import { assertValidInfoHash, assertValidTimeoutSeconds } from './validate.js';
 import { TorrentResolveError, TorrentTimeoutError } from './errors.js';
@@ -75,7 +75,7 @@ export async function resolveMagnetWith(magnetUri, opts = {}, deps = defaultDeps
   }
   let parsed;
   try {
-    parsed = parseMagnet(magnetUri);
+    parsed = readMagnetOrHash(magnetUri);
   } catch (cause) {
     throw new TorrentResolveError(`Invalid magnet URI: ${JSON.stringify(magnetUri)}`, { cause });
   }

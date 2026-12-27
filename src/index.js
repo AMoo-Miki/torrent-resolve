@@ -1,5 +1,6 @@
 import { resolveTorrentFile } from './torrent-file.js';
 import { resolveMagnet, resolveInfoHash } from './resolve-magnet.js';
+import { parseMagnet } from './magnet.js';
 import { shutdownSharedDht } from './shared-dht.js';
 import { configure } from './configure.js';
 import { TorrentResolveError, TorrentTimeoutError } from './errors.js';
@@ -8,6 +9,7 @@ export {
   resolveTorrentFile,
   resolveMagnet,
   resolveInfoHash,
+  parseMagnet,
   shutdownSharedDht,
   configure,
   TorrentResolveError,

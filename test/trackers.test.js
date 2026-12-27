@@ -201,7 +201,7 @@ test("magnetOnlyTrackers gives those the caller did not pass in, compared as the
 test('a magnet with costly or very many trackers is parsed and listed without a long freeze', async () => {
   const source = `
     import { cpuTime } from ${JSON.stringify(new URL('./helpers/cpu-time.js', import.meta.url).href)};
-    import { parseMagnet } from ${JSON.stringify(new URL('../src/parse-magnet.js', import.meta.url).href)};
+    import { readMagnetOrHash } from ${JSON.stringify(new URL('../src/parse-magnet.js', import.meta.url).href)};
     import { buildTrackerList } from ${JSON.stringify(new URL('../src/trackers.js', import.meta.url).href)};
     const cases = [
       ['udp://t-N:1', 200_000],
@@ -214,7 +214,7 @@ test('a magnet with costly or very many trackers is parsed and listed without a 
       const params = Array.from({ length: count }, (_unused, i) => 'tr=' + tracker.replace('N', i));
       const magnet = 'magnet:?xt=urn:btih:${'a'.repeat(40)}&' + params.join('&');
       const started = cpuTime();
-      const { length } = buildTrackerList({ magnetAnnounce: parseMagnet(magnet).announce });
+      const { length } = buildTrackerList({ magnetAnnounce: readMagnetOrHash(magnet).announce });
       console.log(JSON.stringify({ length, cpuMs: cpuTime() - started }));
     }
   `;
