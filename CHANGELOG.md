@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.1.0](https://github.com/AMoo-Miki/torrent-resolve/compare/v2.0.0...v2.1.0) (2026-12-28)
+
+
+### Features
+
+* add `maxPeersPerReply` and `maxPeersPerUdpRequest` to `configure()` ([614ab44](https://github.com/AMoo-Miki/torrent-resolve/commit/614ab4438099e6b5e7a775f63de8fa86fa330740))
+* add `resolvePeerNames` to `configure()` to use peers listed by host name ([785f999](https://github.com/AMoo-Miki/torrent-resolve/commit/785f999aa05ad573cd90b69e814c2c70336aa909))
+
 ## [2.0.0](https://github.com/AMoo-Miki/torrent-resolve/compare/v1.0.1...v2.0.0) (2026-12-27)
 
 

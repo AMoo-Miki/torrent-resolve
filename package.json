@@ -1,6 +1,6 @@
 {
   "name": "torrent-resolve",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Resolve torrent metadata (name, size, files, trackers, and more) from a magnet URI, infohash, or .torrent URL.",
   "license": "MIT",
   "type": "module",
